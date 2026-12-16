@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>企业内部 RAG 智能问答系统 · 技术方案</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --ink: #1f2733;
+    --ink-soft: #5b6675;
+    --line: #e2e6ec;
+    --accent: #2563eb;
+    --accent-soft: #eaf1ff;
+    --green: #15803d;
+    --green-soft: #e8f5ec;
+    --amber: #b45309;
+    --amber-soft: #fdf3e3;
+    --code-bg: #1e2530;
+    --code-ink: #d7e0ec;
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-size: 15px;
+    line-height: 1.75;
+  }
+  .layout { display: flex; max-width: 1240px; margin: 0 auto; gap: 28px; padding: 32px 24px 64px; }
+  nav {
+    width: 210px; flex: 0 0 210px; position: sticky; top: 32px; align-self: flex-start;
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 16px;
+  }
+  nav h4 { margin: 0 0 12px; font-size: 13px; color: var(--ink-soft); font-weight: 600; letter-spacing: .05em; }
+  nav a { display: block; color: var(--ink-soft); text-decoration: none; font-size: 13px; padding: 5px 8px; border-radius: 6px; }
+  nav a:hover { background: var(--accent-soft); color: var(--accent); }
+  main { flex: 1; min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 36px 40px 48px; }
+  header h1 { font-size: 26px; margin: 0 0 10px; line-height: 1.4; }
+  .meta { color: var(--ink-soft); font-size: 13px; display: flex; flex-wrap: wrap; gap: 8px 18px; padding-bottom: 20px; border-bottom: 2px solid var(--line); }
+  h2 { font-size: 19px; margin: 40px 0 14px; padding-left: 12px; border-left: 4px solid var(--accent); }
+  h3 { font-size: 16px; margin: 26px 0 10px; }
+  p { margin: 10px 0; }
+  .lead { background: var(--accent-soft); border: 1px solid #cfe0ff; border-radius: var(--radius); padding: 16px 20px; font-size: 15px; }
+  .lead strong { color: var(--accent); }
+  .core { background: #f0fdf5; border: 1px solid #bbf7d0; border-left: 4px solid var(--green); border-radius: var(--radius); padding: 16px 20px; }
+  .core strong { color: var(--green); }
+  .flip { background: var(--amber-soft); border: 1px solid #fde3b7; border-left: 4px solid var(--amber); border-radius: var(--radius); padding: 14px 18px; font-size: 14px; }
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 9px 12px; text-align: left; vertical-align: top; }
+  th { background: #f0f3f8; font-weight: 600; }
+  tbody tr:nth-child(even) { background: #fafbfd; }
+  .pick { color: var(--green); font-weight: 600; }
+  .no { color: var(--ink-soft); }
+  .tag-yes, .tag-no { display: inline-block; font-size: 12px; padding: 1px 8px; border-radius: 20px; font-weight: 600; }
+  .tag-yes { background: var(--green-soft); color: var(--green); }
+  .tag-no { background: #eef0f3; color: var(--ink-soft); }
+  .trigger { background: var(--amber-soft); border-left: 3px solid var(--amber); padding: 8px 12px; border-radius: 0 6px 6px 0; }
+  .card { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin: 16px 0; }
+  .card-head { display: flex; gap: 10px; align-items: center; background: #f0f3f8; padding: 10px 16px; font-weight: 600; font-size: 15px; }
+  .card-body { padding: 4px 16px 12px; }
+  pre { background: var(--code-bg); color: var(--code-ink); border-radius: 8px; padding: 16px 18px; overflow-x: auto; font-size: 12.5px; line-height: 1.7; }
+  code { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+  .inline-code { background: #eef1f5; color: #b02a5b; padding: 1px 5px; border-radius: 4px; font-family: Consolas, monospace; font-size: 13px; }
+  .note { font-size: 13px; color: var(--ink-soft); background: #f7f9fc; border: 1px dashed var(--line); padding: 10px 14px; border-radius: 8px; }
+  .warn { font-size: 13.5px; color: #7f1d1d; background: #fef2f2; border: 1px solid #fecaca; border-left: 4px solid #dc2626; padding: 10px 14px; border-radius: 8px; }
+  .decision-list { counter-reset: d; list-style: none; padding: 0; }
+  .decision-list li { counter-increment: d; position: relative; padding: 10px 0 10px 38px; border-bottom: 1px solid var(--line); }
+  .decision-list li::before { content: counter(d); position: absolute; left: 0; top: 10px; width: 24px; height: 24px; background: var(--accent); color: #fff; border-radius: 50%; text-align: center; line-height: 24px; font-size: 12px; font-weight: 600; }
+  .done-list { list-style: none; padding: 0; }
+  .done-list li { position: relative; padding: 8px 0 8px 30px; border-bottom: 1px solid var(--line); }
+  .done-list li::before { content: "✓"; position: absolute; left: 2px; top: 8px; color: var(--green); font-weight: 600; }
+  footer { margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--ink-soft); }
+  a { color: var(--accent); }
+  @media (max-width: 900px) {
+    .layout { flex-direction: row; padding: 12px; gap: 12px; }
+    nav { width: 132px; flex: 0 0 132px; position: sticky; top: 12px; padding: 12px 8px; }
+    nav h4 { font-size: 12px; margin-bottom: 8px; }
+    nav a { font-size: 12px; padding: 4px 6px; }
+    main { padding: 18px 14px; }
+  }
+  @media print {
+    body { background: #fff; }
+    nav { display: none; }
+    .layout { display: block; padding: 0; }
+    main { border: none; padding: 0; }
+    h2 { break-after: avoid; }
+    table, .card { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav>
+    <h4>目录</h4>
+    <a href="#s0">一句话结论</a>
+    <a href="#s1">1 · 场景基线</a>
+    <a href="#s2">2 · 整体架构</a>
+    <a href="#s3">3 · 选型决策矩阵</a>
+    <a href="#s4">4 · 存储与一致性</a>
+    <a href="#s5">5 · 可观测与可评测</a>
+    <a href="#s6">6 · 切换触发总表</a>
+    <a href="#s7">7 · 实施路线</a>
+    <a href="#s8">8 · 风险与克制</a>
+    <a href="#s9">9 · 决策状态</a>
+    <a href="#appendix">附录 · 参考来源</a>
+  </nav>
+
+  <main>
+    <header>
+      <h1>企业内部 RAG 智能问答系统 · 技术方案</h1>
+      <div class="meta">
+        <span>适用场景：千人以下企业内部知识库问答</span>
+        <span>方向：A · 内部知识助手</span>
+        <span>存储：MySQL 8 + Milvus</span>
+        <span>状态：v0.6</span>
+        <span>日期：2026-12-16</span>
+      </div>
+    </header>
+
+    <h2 id="s0">一句话结论</h2>
+    <p class="lead">自研轻量版，<strong>MySQL 8 存元信息 + Milvus standalone 存向量</strong>，前端 React 18 + Vite 7（<strong>一个应用四页一个端口</strong>），LLM 生成<strong>复用企业 AI 平台网关</strong>（不自建），企业身份<strong>走钉钉登录</strong>；既服务员工问答（<span class="inline-code">/chat</span>），也作为<strong>企业 AI 中台的上下文供应层</strong>（<span class="inline-code">/search</span> + MCP 工具，只供带引用的 chunk 不生成答案）；<strong>每个组件都预设切换阈值</strong>，触达阈值再换，不提前过度设计。版本化从第一天做，可观测与可评测从第一天做。双写一致性靠 outbox + 版本软切换治理——这是这套组合唯一需要额外付出的代价，也是必须做对的部分。</p>
+
+    <h2 id="s1">1 · 场景基线（所有选型的依据）</h2>
+    <table>
+      <thead><tr><th>维度</th><th>假设值</th><th>对选型的影响</th></tr></thead>
+      <tbody>
+        <tr><td>用户规模</td><td>1000 人，200–300 日活</td><td>Milvus standalone 足够，不需要 K8s 集群</td></tr>
+        <tr><td>问答量</td><td>~2400 次/天，峰值 1–3 QPS</td><td>向量检索延迟目标 &lt; 200ms，Milvus 轻松满足</td></tr>
+        <tr><td>文档量</td><td>几万份 → 50–100 万 chunk</td><td>起步单机可容纳，且预留了千万级水平扩展路径</td></tr>
+        <tr><td>数据类型</td><td>PDF/Word/Excel/PPT/扫描件</td><td>解析质量是第一风险点，需重点投入</td></tr>
+        <tr><td>合规要求</td><td>部门级权限隔离、引用溯源、操作审计</td><td>权限字段冗余进 Milvus 做检索阶段过滤，全链路留痕</td></tr>
+        <tr><td>团队</td><td>1–3 人维护，MySQL 技能栈为主</td><td>复用现有能力；Milvus 是有价值的通用技能沉淀；运维复杂度可控但非零</td></tr>
+      </tbody>
+    </table>
+    <p class="note">若真实数据偏离（向量 &gt; 500 万、峰值 &gt; 50 QPS），按第 6 节切换阈值重新评估。</p>
+
+    <h2 id="s2">2 · 整体架构</h2>
+    <p><strong>系统分层架构图：</strong></p>
+    <div style="border:1px solid var(--line);border-radius:var(--radius);padding:18px;background:#fbfcfe;overflow-x:auto;">
+    <svg viewBox="0 0 900 620" width="100%" style="min-width:680px;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="系统分层架构图">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M2 1L8 5L2 9" fill="none" stroke="#5b6675" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </marker>
+      </defs>
+      <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif">
+        <text x="20" y="26" font-size="13" font-weight="600" fill="#2563eb">接入层（两类消费方）</text>
+        <rect x="20" y="36" width="250" height="52" rx="8" fill="#eaf1ff" stroke="#2563eb" stroke-width="0.8"/>
+        <text x="145" y="58" font-size="13" text-anchor="middle" fill="#1f2733">钉钉工作台 · 端内免登</text>
+        <text x="145" y="76" font-size="11.5" text-anchor="middle" fill="#5b6675">PC 浏览器 · OAuth2 扫码</text>
+        <rect x="330" y="36" width="230" height="52" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.8"/>
+        <text x="445" y="58" font-size="13" text-anchor="middle" fill="#1f2733">React 18 + Vite 7</text>
+        <text x="445" y="76" font-size="11.5" text-anchor="middle" fill="#5b6675">会话 / 知识库 / 评测</text>
+        <rect x="620" y="36" width="260" height="52" rx="8" fill="#f5f0ff" stroke="#7c3aed" stroke-width="0.8"/>
+        <text x="750" y="58" font-size="13" text-anchor="middle" fill="#1f2733">企业 AI 中台 · Agent</text>
+        <text x="750" y="76" font-size="11.5" text-anchor="middle" fill="#5b6675">MCP 工具 knowledge_search</text>
+        <line x1="270" y1="62" x2="326" y2="62" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+
+        <text x="20" y="126" font-size="13" font-weight="600" fill="#2563eb">API 层 · FastAPI</text>
+        <rect x="20" y="136" width="860" height="52" rx="8" fill="#f0f3f8" stroke="#cbd5e1" stroke-width="0.8"/>
+        <g font-size="12.5" fill="#1f2733" text-anchor="middle">
+          <text x="92" y="161">/auth</text><text x="92" y="178" font-size="11" fill="#5b6675">钉钉鉴权</text>
+          <text x="235" y="161">/chat</text><text x="235" y="178" font-size="11" fill="#5b6675">流式问答</text>
+          <text x="378" y="161">/upload</text><text x="378" y="178" font-size="11" fill="#5b6675">文档入库</text>
+          <text x="521" y="161">/search</text><text x="521" y="178" font-size="11" fill="#7c3aed">知识检索(供Agent)</text>
+          <text x="664" y="161">/eval</text><text x="664" y="178" font-size="11" fill="#5b6675">评测</text>
+          <text x="807" y="161">/feedback</text><text x="807" y="178" font-size="11" fill="#5b6675">纠错回流</text>
+        </g>
+        <line x1="445" y1="88" x2="260" y2="132" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+        <line x1="750" y1="88" x2="540" y2="132" stroke="#7c3aed" stroke-width="1.4" marker-end="url(#ah)"/>
+
+        <text x="20" y="226" font-size="13" font-weight="600" fill="#15803d">核心链路层</text>
+        <rect x="20" y="236" width="410" height="60" rx="8" fill="#e8f5ec" stroke="#15803d" stroke-width="0.8"/>
+        <text x="225" y="261" font-size="13" text-anchor="middle" fill="#1f2733">在线：混合召回 → RRF → Rerank</text>
+        <text x="225" y="281" font-size="11.5" text-anchor="middle" fill="#5b6675">→ Top5 → 带引用生成</text>
+        <rect x="470" y="236" width="410" height="60" rx="8" fill="#e8f5ec" stroke="#15803d" stroke-width="0.8"/>
+        <text x="675" y="261" font-size="13" text-anchor="middle" fill="#1f2733">离线：解析 → 结构切片</text>
+        <text x="675" y="281" font-size="11.5" text-anchor="middle" fill="#5b6675">→ BGE-M3 向量化 → 双写</text>
+        <line x1="295" y1="188" x2="240" y2="232" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+        <line x1="490" y1="188" x2="670" y2="232" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+
+        <text x="20" y="326" font-size="13" font-weight="600" fill="#b45309">模型层</text>
+        <rect x="20" y="336" width="410" height="60" rx="8" fill="#fdf3e3" stroke="#b45309" stroke-width="0.8"/>
+        <text x="225" y="360" font-size="13" text-anchor="middle" fill="#1f2733">企业 AI 平台网关（复用）</text>
+        <text x="225" y="380" font-size="11.5" text-anchor="middle" fill="#5b6675">LLM 生成 · OpenAI 兼容 · 成本计量</text>
+        <rect x="470" y="336" width="410" height="60" rx="8" fill="#fdf3e3" stroke="#b45309" stroke-width="0.8"/>
+        <text x="675" y="360" font-size="13" text-anchor="middle" fill="#1f2733">本地 BGE-M3 + Rerank</text>
+        <text x="675" y="380" font-size="11.5" text-anchor="middle" fill="#5b6675">Embedding / 重排 · 零调用费</text>
+        <line x1="225" y1="296" x2="225" y2="332" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+        <line x1="675" y1="296" x2="675" y2="332" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+
+        <text x="20" y="426" font-size="13" font-weight="600" fill="#2563eb">数据层</text>
+        <rect x="20" y="436" width="410" height="60" rx="8" fill="#eaf1ff" stroke="#2563eb" stroke-width="0.8"/>
+        <text x="225" y="460" font-size="13" text-anchor="middle" fill="#1f2733">MySQL 8 · 唯一真相源</text>
+        <text x="225" y="480" font-size="11.5" text-anchor="middle" fill="#5b6675">元信息 / 版本 / outbox / trace / 用户-部门</text>
+        <rect x="470" y="436" width="410" height="60" rx="8" fill="#eaf1ff" stroke="#2563eb" stroke-width="0.8"/>
+        <text x="675" y="460" font-size="13" text-anchor="middle" fill="#1f2733">Milvus standalone · 派生索引</text>
+        <text x="675" y="480" font-size="11.5" text-anchor="middle" fill="#5b6675">dense+sparse 向量 / scalar 权限字段</text>
+        <line x1="225" y1="396" x2="225" y2="432" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+        <line x1="675" y1="396" x2="675" y2="432" stroke="#5b6675" stroke-width="1.4" marker-end="url(#ah)"/>
+
+        <rect x="20" y="530" width="860" height="72" rx="8" fill="#f0fdf5" stroke="#15803d" stroke-width="0.8" stroke-dasharray="5 4"/>
+        <text x="40" y="552" font-size="13" font-weight="600" fill="#15803d">治理层 + 观测/评测层（贯穿全局）</text>
+        <text x="40" y="574" font-size="12" fill="#1f2733">版本 / 血缘 lineage / 幂等 upsert / outbox / 审计 / 缓存 / alias 原子切换</text>
+        <text x="40" y="592" font-size="12" fill="#1f2733">全链路 trace（贯通平台 trace_id） → 五层归因 → 评测集回归门禁 → bad case 回流闭环</text>
+      </g>
+    </svg>
+    </div>
+    <p class="note">图中钉钉登录位于接入层：userId 映射部门后写入 JWT，部门/acl 作为 Milvus scalar field 在检索阶段过滤；LLM 生成经平台网关，Embedding/Rerank 本地常驻。接入层有两类消费方——员工前端走 <span class="inline-code">/chat</span>（RAG 生成答案），企业 AI 中台 Agent 走 <span class="inline-code">/search</span>（只取带引用的候选 chunk，自己生成答案）。</p>
+    <p><strong>离线索引链路（重活前移）：</strong></p>
+    <pre>多格式解析 → 结构感知切片 → 元数据标注 → BGE-M3 向量化 → 双写入库
+(PyMuPDF/docx/openpyxl + OCR)  (父子chunk)   MySQL元信息 + Milvus稠密/稀疏向量
+                                             (outbox 保证提交后必投递)</pre>
+    <p><strong>在线查询链路（最小充分证据）：</strong></p>
+    <pre>问题 → MySQL读current_version → Milvus混合召回(dense+sparse+权限) → RRF → Rerank Top5 → 带引用生成</pre>
+    <p><strong>治理层：</strong></p>
+    <pre>版本化 + 血缘lineage + 幂等upsert + outbox + 审计 + 缓存 + 限流 + alias原子切换</pre>
+    <p><strong>观测/评测层（贯穿两条链路）：</strong></p>
+    <pre>全链路trace → 五层归因 → 评测集回归门禁 → bad case 回流闭环</pre>
+    <p>设计原则：MySQL 是唯一真相源，Milvus 是可从 MySQL 重建的派生索引；索引时把理解成本高的事做完，查询时只做最小充分检索；每一次问答都可回放、可度量、可归因。</p>
+
+    <h2 id="s3">3 · 选型决策矩阵（核心）</h2>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选自研</span> 3.1 总体路线：自研轻量版 vs 直接部署 RAGFlow</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>选自研轻量版</th><th>选 RAGFlow</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>① 代码自主，可对接内部系统、权限体系；② 可沉淀为可讲清的技术资产；③ 架构分层可 1:1 借鉴 RAGFlow，不吃亏；④ 观测/评测可按需自建，不被黑盒绑架</td><td>① 1–2 周开箱上线；② 解析/切片/溯源/工作流全都有；③ 社区活跃（95k star）</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>需自己踩坑，1–2 个月才能稳定</td><td>① 重（4C/16G/50G 起步 + 5 中间件）；② 1.0 刚从 Python 重写为 Go，迭代激进；③ 定制受限于其抽象；④ 黑盒调参，团队学不到东西</td></tr>
+            <tr><td><strong>切换条件</strong></td><td class="trigger">—</td><td class="trigger">出现任一：① 团队只有 1 人且要求 2 周内上线；② 需要其复杂 Agent 工作流/多数据源连接器，自研 ROI 太低；③ 评测证明自研检索质量明显落后且无力调优</td></tr>
+          </tbody>
+        </table>
+        <p><strong>结论</strong>：选自研，但把 RAGFlow 当架构教科书。它的三个设计必须抄：模板化切片 + 可视化人工干预、多路召回 + 融合重排 + 引用溯源、幂等/版本/血缘/审计治理范式。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选 Milvus</span> 3.2 向量存储：Milvus vs pgvector（主选型）</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>Milvus standalone</th><th>pgvector</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>① 百万到千万级向量可水平扩展，无需分库分表；② dense + sparse 混合召回库内完成（BGE-M3 的 sparse 输出 / 较新版本内置 BM25 全文检索），<strong>不再需要额外引入 Elasticsearch</strong>；③ 双 collection + alias 原子切换，全量重建不中断服务；④ 分区 + scalar field 过滤，部门级权限在检索阶段生效；⑤ 团队普遍要掌握的生产级向量库，招聘/交接/能力沉淀都有价值</td><td>① 一个 PostgreSQL 同时搞定向量 + 全文 + 元数据 + 事务，<strong>无双写一致性问题</strong>；② 运维极简，一个容器；③ 千人规模性能完全够</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>① 多组件（Milvus + etcd + 对象存储），运维比单库重；② 双写一致性要自己治理（outbox + 版本软切换）；③ 千人规模用不满其分布式能力</td><td>① 单机上限约千万级向量，超大规模需分库分表；② 向量与元信息强耦合，独立扩缩容困难；③ 技能通用性与扩展性弱于 Milvus</td></tr>
+            <tr><td><strong>切换阈值</strong></td><td class="trigger">—</td><td class="trigger">触达任一条即评估退回：① 向量长期 &lt; 100 万且不再增长，组件成本不划算；② 团队确实无力维护 Milvus（etcd/对象存储故障无法排查）；③ 业务要求元信息与向量在同一事务内强一致，不愿承担任何同步延迟</td></tr>
+            <tr><td><strong>迁移路径</strong></td><td class="trigger">—</td><td class="trigger">MySQL 元信息保持不变 → 双写 pgvector → 读切验证 → 停写 Milvus；或从 MySQL 的 chunk 原文批量重 embed 灌入 pgvector</td></tr>
+          </tbody>
+        </table>
+        <p class="flip"><strong>选型翻转说明</strong>：v0.2 曾推荐 pgvector，理由是"单库消掉双写一致性"。用户拍板翻转——团队技能栈以 MySQL 为主、Milvus 是更通用的 AI 基础设施能力，且需为未来千万级向量预留扩展路径。双写一致性不再是"不可接受"，而是"用四板斧治理的可控成本"（见第 4 章）。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选 MySQL 8</span> 3.3 关系库：MySQL 8.0 vs PostgreSQL（主选型）</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>MySQL 8.0</th><th>PostgreSQL</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>① 团队普遍熟悉，DBA/运维/招聘成本最低；② 本方案中它<strong>只承担元信息、事务、outbox、trace</strong>，不承担全文检索——PG 的 tsvector 优势在这里用不上；③ JSON 字段存 trace/灵活元数据足够；④ 与企业现有基础设施兼容</td><td>① pgvector 可做库内向量检索；② tsvector 全文检索强；③ 复杂 JSON/高级 SQL 能力强</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>全文检索能力弱——但本方案不需要它做检索，检索全在 Milvus</td><td>① 引入一套团队不熟的数据库技能栈；② 其向量/全文优势已被 Milvus 覆盖，等于重复建设</td></tr>
+            <tr><td><strong>切换条件</strong></td><td class="trigger">—</td><td class="trigger">① 未来要在关系库内直接做向量检索（退回 pgvector 路线）；② 复杂 JSON 查询或高级 SQL 成为瓶颈；③ 公司基建只提供 PostgreSQL</td></tr>
+          </tbody>
+        </table>
+        <p class="note">v0.2 里"不选 MySQL 因其全文检索弱"的理由，在向量检索下放 Milvus 后<strong>不再成立</strong>——这是选型翻转的核心逻辑。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选本地 BGE-M3</span> 3.4 Embedding：BGE-M3 本地 vs 云端 API</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>BGE-M3 本地</th><th>云端 API</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>① dense + sparse 一次出，正好喂给 Milvus 做混合召回；② 中文效果好；③ 无调用成本，数据不出内网；④ 可缓存向量</td><td>效果略好、免运维</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>需 GPU 或 CPU 推理资源（CPU 慢）</td><td>① 数据出内网（合规风险）；② 按量计费，百万 chunk 成本可观；③ 依赖外网稳定性</td></tr>
+            <tr><td><strong>切换条件</strong></td><td class="trigger">—</td><td class="trigger">评测显示中文检索效果明显不足；或本地无 GPU 且 CPU 索引速度无法接受；或合规允许外传且追求免运维</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选本地 Rerank</span> 3.5 Rerank：bge-reranker-v2-m3 本地 vs API</div>
+      <div class="card-body">
+        <p>Top50→Top5 精度提升明显，本地 CPU/GPU 可跑，延迟可控。</p>
+        <p class="trigger"><strong>切换条件</strong>：本地延迟 &gt; 500ms 影响体验；或 QPS 高到本地算力成为瓶颈 → 换 API Rerank。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">已拍板 复用平台网关</span> 3.6 LLM 网关：复用企业 AI 平台网关</div>
+      <div class="card-body">
+        <div class="flip">v0.3 曾选自建 LiteLLM；v0.4 翻转——企业已有 AI 平台，网关能力（多厂商接入 / Key 管理 / 成本计量 / 限流熔断）已是现成基础设施。重复建设 = 两套 Key + 两套计量 + 两套限流。</div>
+        <p><strong>为什么</strong>：多厂商接入、Key 管理、token 计量、限流熔断都是平台已实现的能力；RAG 项目只做网关的<strong>调用方</strong>，通过 OpenAI 兼容端点接入，零适配成本；成本按平台既有维度归集，无需重复造轮子。</p>
+        <p><strong>不选自建 LiteLLM / 直连厂商</strong>：重复建设且分裂 Key 与成本账本；直连会绕过平台配额与审计，属明确禁止项。</p>
+        <p><strong>复用要打通三个接口点</strong>（真正的落地工作）：</p>
+        <table>
+          <thead><tr><th style="width:14%">接口</th><th>怎么打通</th><th>不打通的后果</th></tr></thead>
+          <tbody>
+            <tr><td><strong>调用</strong></td><td>标准 OpenAI SDK，<span class="inline-code">base_url</span> 指向平台网关，模型名用平台注册 ID</td><td>每换一次模型就改代码</td></tr>
+            <tr><td><strong>计量</strong></td><td>调用透传 <span class="inline-code">session_id</span> / <span class="inline-code">trace_id</span> / 业务标签作 metadata，平台账单按此归集</td><td>算不出单次问答成本，无法做成本分析</td></tr>
+            <tr><td><strong>trace 关联</strong></td><td>RAG 的 <span class="inline-code">qa_trace</span> 与平台网关日志用同一个 trace_id 串联</td><td>定位不到"网关这一跳"的耗时与限流，归因链断在 L5</td></tr>
+          </tbody>
+        </table>
+        <p class="note"><strong>关键认知</strong>：复用网关不是零成本——真正的工作在<strong>成本归因</strong>和 <strong>trace 打通</strong>：平台买了单，但要能回答"这一次问答花了多少钱、哪一跳慢了"。</p>
+        <p class="note"><strong>Embedding / Rerank 不走网关</strong>：BGE-M3 / Rerank 本地常驻。调用极高频（每问数十次）、零调用费、数据不出内网、不占平台配额。网关只管 LLM 生成。</p>
+        <p class="trigger"><strong>切换条件</strong>：平台无 OpenAI 兼容端点 → 加一层薄适配（非自建网关）；平台长期无 SLA 且不可用 → 评估直连。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选自研解析栈</span> 3.7 文档解析：PyMuPDF + python-docx + openpyxl</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>自研解析栈</th><th>unstructured / Tika / 商业方案</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>轻量可控、无重型依赖、可按企业文档特点定制（表格转 Markdown、页眉页脚清洗）</td><td>开箱支持格式多</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>需自己处理扫描件 OCR（接 PaddleOCR）</td><td>① unstructured 依赖重、启动慢；② 商业方案有成本和锁定</td></tr>
+            <tr><td><strong>切换条件</strong></td><td class="trigger">—</td><td class="trigger">文档格式极其多样且自研解析覆盖率 &lt; 80%；或扫描件占比高且 OCR 准确率不达标</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选手写 Pipeline</span> 3.8 编排：手写 Pipeline vs LangChain</div>
+      <div class="card-body">
+        <table>
+          <thead><tr><th style="width:14%"></th><th>手写 Pipeline</th><th>LangChain</th></tr></thead>
+          <tbody>
+            <tr><td><strong>为什么</strong></td><td>链路固定（索引 + 查询两条），手写更透明、可控、无版本升级破坏风险</td><td>组件丰富、社区大</td></tr>
+            <tr><td><strong>为什么不选</strong></td><td>复杂 Agent 编排需自己实现</td><td>抽象层多、版本变动频繁、调试困难；固定链路用不上其灵活性</td></tr>
+            <tr><td><strong>切换条件</strong></td><td class="trigger">—</td><td class="trigger">需要复杂多 Agent 编排、工具调用链、动态路由时</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">已拍板 React</span> 3.9 前端：React 18 + Vite 7</div>
+      <div class="card-body">
+        <p><strong>为什么</strong>：一步到位做生产级交互——会话列表、引用溯源侧栏、文档/切片管理、权限后台；布局信息架构参考 RAGFlow（主导航 + 二级侧栏 + 主工作区 + 引用侧栏），但<strong>不抄它的 100+ 依赖</strong>（XYFlow/Monaco/Lexical 等一律不要）。</p>
+        <p><strong>技术栈</strong>：React 18 + Vite 7 + 轻量 UI 库（shadcn/ui 按需或 Ant Design）+ 单状态管理。</p>
+        <p><strong>为什么不选 Streamlit</strong>：一旦要切片可视化编辑、权限后台、多租户管理，Streamlit 立刻不够用，二次重写成本高于一步到位。</p>
+        <p><strong>一个前端应用，四个页面，一个端口</strong>。知识库不需要单独起服务/开端口——四个页面是同一个 React 应用的不同路由，共用一个 FastAPI 后端、一个对外端口。分开部署只会增加鉴权、CORS、部署复杂度，无收益。</p>
+        <table>
+          <thead><tr><th style="width:14%">页面路由</th><th style="width:16%">使用者</th><th>用途</th><th style="width:20%">排期</th></tr></thead>
+          <tbody>
+            <tr><td><span class="inline-code">/chat</span></td><td>全员员工</td><td>提问、看引用溯源、点踩纠错</td><td><strong>P0</strong></td></tr>
+            <tr><td><span class="inline-code">/knowledge</span></td><td>知识管理员</td><td>上传文档、看切片结果、手动干预切分、重索引、版本回滚</td><td><strong>P1</strong>（上传 + 切片可视化必须先做，否则 P2 多格式/权限无操作界面）</td></tr>
+            <tr><td><span class="inline-code">/eval</span></td><td>运维 / 管理员</td><td>评测集得分、五层归因看板、bad case 列表</td><td>P1–P2</td></tr>
+            <tr><td><span class="inline-code">/admin</span></td><td>管理员</td><td>用户/部门同步状态、文档级权限配置</td><td><strong>P2</strong>（多部门权限上线时同步给管理界面）</td></tr>
+          </tbody>
+        </table>
+        <p class="note"><strong>排期提醒</strong>：之前 P0 只写了"React 会话页骨架"（即 <span class="inline-code">/chat</span>），其余三页没有明确排期。若"知识库要给人用"是硬需求，这三页必须排进去，否则上线后每次加文档都要研发介入。上表已给出优先级。</p>
+        <p class="trigger"><strong>切换条件</strong>：无（若团队完全没有前端资源，可临时用 Streamlit 做 P0 验证，P1 起迁 React）。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">选 outbox</span> 3.10 队列/缓存：outbox vs Kafka</div>
+      <div class="card-body">
+        <p>千人规模下消息量小，outbox 表 + 后台 worker 轮询足够，且 outbox 正是双写一致性的关键抓手。</p>
+        <p class="trigger"><strong>切换条件</strong>：索引任务积压严重、需要多 worker 分布式消费、或需要严格削峰时 → Kafka / Redis Streams。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">已拍板 钉钉登录</span> 3.11 企业身份对接：钉钉登录</div>
+      <div class="card-body">
+        <div class="flip">用户已明确：企业身份用钉钉登录，不自建账号体系、不接 LDAP。企业已在钉钉办公，员工天然有身份，零额外注册与密码管理。</div>
+        <p><strong>两种入口，一次登录换身份：</strong></p>
+        <table>
+          <thead><tr><th style="width:14%">入口</th><th>场景</th><th>官方流程（钉钉开放平台）</th></tr></thead>
+          <tbody>
+            <tr><td><strong>端内免登</strong></td><td>钉钉工作台 H5 打开</td><td>前端 <span class="inline-code">dd.requestAuthCode({"corpId","clientId"})</span> 拿 code → 后端用 Client ID/Secret 换应用 AccessToken → 调「免登码获取用户信息」接口拿 <span class="inline-code">userId</span> / <span class="inline-code">unionId</span></td></tr>
+            <tr><td><strong>端外扫码</strong></td><td>PC 浏览器直接访问</td><td>跳转 <span class="inline-code">login.dingtalk.com/oauth2/auth</span>（<span class="inline-code">scope=openid</span> 或 <span class="inline-code">openid corpid</span>）→ 回调拿 code → 换 token → 拿 userId + 组织 id</td></tr>
+          </tbody>
+        </table>
+        <p><strong>登录后的权限链路（决定 RAG 数据隔离是否成立）：</strong></p>
+        <pre>钉钉 userId/unionId → 查本地 user 表（部门 dept / 角色 role / 可访问 acl）
+                   → 签发系统 JWT（带 dept + acl，避免每请求都调钉钉）
+                   → /chat 解析 JWT → dept/acl 作为 Milvus scalar field 过滤
+                   → 只在权限内 chunk 参与召回（生成后过滤 = 泄露，禁止）</pre>
+        <p><strong>部门数据来源</strong>：登录时从钉钉通讯录同步 <span class="inline-code">userId → department</span> 落 MySQL <span class="inline-code">user</span> / <span class="inline-code">user_dept</span> 表；定时任务增量同步组织变更（入职/调岗/离职）。<strong>不要每次问答都实时调钉钉通讯录</strong>——延迟高且会被限流。</p>
+        <p><strong>不选自建账号 / LDAP</strong>：钉钉端内免登体验最好（工作台点开即进）；自建账号要承担密码策略/找回/审计，与"内部工具轻量"冲突。</p>
+        <p class="trigger"><strong>切换条件</strong>：仅当企业弃用钉钉改用其他 IM（企微/飞书）时替换本层；核心 RAG 链路与权限模型不变（JWT 里的 dept/acl 通用）。</p>
+        <p class="note"><strong>诚实提示</strong>：端内免登必须在钉钉客户端内运行，端外浏览器不可用——所以端外必须保留 OAuth2 扫码入口，两条缺一不可。</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><span class="tag-yes">方向已定</span> 3.12 对外服务形态：RAG → 企业 AI 中台（双消费方 + MCP 工具）</div>
+      <div class="card-body">
+        <div class="flip"><strong>这是双向关系，不是单向依赖</strong>：中台给 RAG 提供 LLM 网关（3.6 已拍板），RAG 反过来给中台提供<strong>带引用的知识检索能力</strong>。正是 RAGFlow 1.0"编排与上下文供应解耦"的思路——中台负责 Agent 编排，RAG 负责供应知识，不用部署 RAGFlow，自己的 RAG 就是这个上下文供应层。</div>
+        <p><strong>两类消费方，同一套核心，不同返回物：</strong></p>
+        <table>
+          <thead><tr><th style="width:16%">消费方</th><th>接口形态</th><th>返回什么</th><th style="width:18%">谁生成答案</th></tr></thead>
+          <tbody>
+            <tr><td>员工前端</td><td><span class="inline-code">/chat</span></td><td>完整答案 + 引用 + 溯源</td><td>RAG 侧 LLM（经平台网关）</td></tr>
+            <tr><td>中台 Agent</td><td><span class="inline-code">/search</span> HTTP + <strong>MCP 工具</strong> <span class="inline-code">knowledge_search</span></td><td>候选 chunk + 引用元数据，<strong>不生成答案</strong></td><td>中台 Agent 自己</td></tr>
+          </tbody>
+        </table>
+        <p><strong>为什么给 Agent 的是"知识工具"而非"问答服务"</strong>：Agent 自带推理能力，要的是证据材料，不是另一个模型总结好的答案。让 RAG 再生成一次 = 两个模型叠加，答案失真、成本翻倍、责任边界模糊。所以 <span class="inline-code">/search</span> 只返回 Top-N chunk + 引用，由 Agent 自己组织语言。</p>
+        <p><strong><span class="inline-code">/search</span> 接口定义（供中台/Agent 调用）：</strong></p>
+        <pre>POST /search
+Headers: Authorization: Bearer &lt;service_jwt&gt;   # 中台服务身份，带终端用户声明(on-behalf-of)
+Body: { "query": "报销标准是什么", "top_k": 10,
+        "dept": ["D01","D07"],   # 终端用户部门，原样透传，不由 Agent 自填
+        "acl": ["doc:xxx"], "trace_id": "tr-8f3a..." }
+Return: { "chunks": [ { "chunk_id":"...", "text":"...", "score":0.83,
+            "source": {"doc_id":"...","page":12,"section":"...","version":"v3"} } ],
+          "trace_id": "tr-8f3a..." }
+# 只返回候选 chunk + 引用元数据，不调用 LLM 生成答案</pre>
+        <p><strong>三个必须守住的接口契约：</strong></p>
+        <ol>
+          <li><strong>权限透传（安全边界）</strong>：中台调用必须带终端用户 <span class="inline-code">dept/acl</span>，RAG 在召回阶段过滤，<strong>不能因为"是中台调的"就放开</strong>。更严格地：<span class="inline-code">dept/acl</span> 必须由中台用终端用户令牌（on-behalf-of）签发，不能让 Agent 自己填——否则任何 Agent 都能伪造部门绕过隔离。</li>
+          <li><strong>trace 关联</strong>：中台 Agent trace 与 RAG <span class="inline-code">qa_trace</span> 用<strong>同一个 <span class="inline-code">trace_id</span></strong> 串起来。否则答错时定位不到是"RAG 没召回"还是"Agent 用错了材料"，五层归因会断在中台这一跳。</li>
+          <li><strong>工具只供上下文</strong>：<span class="inline-code">/search</span> 返回 chunk + 引用，不替 Agent 生成结论。</li>
+        </ol>
+        <p><strong>MCP 工具封装（排期 P3</strong>，不阻塞 P0–P2 内部助手主线）：把 <span class="inline-code">/search</span> 注册成中台的 <span class="inline-code">knowledge_search</span> 工具，遵循中台已有的 MCP 工具治理范式；工具描述写清"返回候选证据，需自行归纳并标注引用"。</p>
+        <p class="warn"><strong>诚实提醒</strong>：做成 MCP 工具后<strong>调用量会上涨</strong>——每个 Agent 每一步检索都调，不再受限于人工问答频次。限流与成本归因（3.6 三个接口点）必须从"锦上添花"升级为"必须做"；<span class="inline-code">/search</span> 的 QPS 上限要单独设，避免跑飞的 Agent 打满 Milvus。</p>
+        <p class="trigger"><strong>切换条件</strong>：无（服务形态是定位，不是可替换组件）。仅当中台没有 MCP/HTTP 调用能力时，退化为只服务员工前端。</p>
+      </div>
+    </div>
+
+    <h2 id="s4">4 · 存储与更新设计（双写一致性的核心）</h2>
+
+    <h3>4.1 三层 hash</h3>
+    <table>
+      <thead><tr><th>层级</th><th>字段</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td>文件级</td><td><span class="inline-code">file_hash</span> = SHA256(原始二进制)</td><td>相同则整份跳过，零成本</td></tr>
+        <tr><td>切片级</td><td><span class="inline-code">chunk_hash</span> = SHA256(归一化文本)</td><td>相同则复用旧向量，只重 embed 变化的 chunk</td></tr>
+        <tr><td>模型级</td><td><span class="inline-code">embed_model_ver</span> + <span class="inline-code">chunker_ver</span></td><td>变了则全量重建，无法增量</td></tr>
+      </tbody>
+    </table>
+    <p class="note">归一化：去多余空白、统一换行，保留原文用于展示引用和 Milvus 重建。否则格式微调会让所有 chunk hash 变化，退化成全量重建。</p>
+
+    <h3>4.2 更新策略：逻辑版本化 + 物理 chunk upsert + 检索认当前版</h3>
+    <ul>
+      <li><strong>文件层</strong>：同 <span class="inline-code">doc_id</span> 在 MySQL 新增 version 记录（<span class="inline-code">status=building</span>），旧版继续服务</li>
+      <li><strong>chunk 层</strong>：<span class="inline-code">chunk_id = hash(doc_id, version, seq)</span> 作 MySQL 主键 + Milvus 主键，upsert 天然幂等</li>
+      <li><strong>向量层</strong>：Milvus 写新 version 的向量，<span class="inline-code">version</span> / <span class="inline-code">dept</span> / <span class="inline-code">acl</span> 作为 scalar field 随向量一起写；旧版向量保留一个 GC 周期后异步删除</li>
+      <li><strong>切换</strong>：新版索引全量建好后，MySQL 事务原子更新 <span class="inline-code">current_version</span>；查询时先从 MySQL 读指针，作为 Milvus expression 的过滤条件，瞬间生效，切错一条 UPDATE 回滚</li>
+    </ul>
+
+    <h3>4.3 向量重建的两种场景</h3>
+    <p><strong>增量更新（99% 日常）</strong>：逐 chunk 比对 <span class="inline-code">chunk_hash</span>，未变复用旧向量，只 embed 变化部分。100 页文档改 3 段，只 embed 3 段。</p>
+    <p><strong>全量重建（仅三种情况）</strong>：换 embedding 模型 / 改维度 / 切片策略大改。用双 collection + alias 原子切换：</p>
+    <ul>
+      <li>新 collection <span class="inline-code">rag_chunk_{model}_v{n}</span> 后台灌数据，旧 collection 继续服务</li>
+      <li>灌完校验数量/抽样检索通过，把 alias <span class="inline-code">rag_chunk</span> 从旧指到新（一瞬间）</li>
+      <li>观察无异常再删旧 collection</li>
+    </ul>
+    <p>不在原 collection 上边删边写——Milvus 的删除是标记删除 + 后台 compaction，边删边写会制造大量空洞。</p>
+
+    <h3>4.4 两套存储的最小结构</h3>
+    <p><strong>MySQL 8.0</strong>（真相源）：</p>
+    <pre>doc(doc_id, current_version, status, title, dept, created_at)
+doc_version(doc_id, version, file_hash, chunker_ver, embed_model_ver, status)
+chunk(chunk_id PK, doc_id, version, seq, chunk_hash, text, page, section, dept)
+outbox(event_id, payload, status, retry_count, created_at)
+qa_trace(trace_id PK, user_id, dept, query, ts, stages JSON, answer, feedback, latency_breakdown)</pre>
+    <p><strong>Milvus collection</strong> <span class="inline-code">rag_chunk_{model}_v{n}</span>（可从 MySQL 重建）：</p>
+    <pre>chunk_id        VARCHAR, PRIMARY KEY
+doc_id          VARCHAR
+version         INT64        -- 过滤 current_version
+dept / acl      VARCHAR      -- 权限过滤（MySQL 冗余副本，以 MySQL 为准）
+dense           FLOAT_VECTOR(1024)
+sparse          SPARSE_FLOAT_VECTOR   -- BGE-M3 sparse（或改用内置 BM25 全文检索）
+page / section  VARCHAR</pre>
+    <p class="note">alias <span class="inline-code">rag_chunk</span> → 当前 collection，应用只认 alias，不认具体集合名。</p>
+
+    <h3>4.5 双写一致性：生产级七条硬约束</h3>
+    <ol class="decision-list">
+      <li><strong>单一真相源</strong>：MySQL 事务提交才算生效；Milvus 是可重建派生索引，chunk 原文存 MySQL，重建时从 MySQL 重 embed 灌入</li>
+      <li><strong>状态机 + outbox</strong>：uploaded → chunking → embedding → indexing → active → archived 每步落库；outbox 保证"DB 提交后必发消息"，杜绝双写丢事件</li>
+      <li><strong>幂等</strong>：worker 凭 chunk_id upsert；消息重投只延长 lease，不重置已完成进度</li>
+      <li><strong>可见性</strong>：status=active + version=current_version 双条件才进检索，构建中的版本绝不半路泄漏</li>
+      <li><strong>回滚</strong>：current_version 是可改指针，切错一条 UPDATE 回滚，比删向量重建快几个数量级</li>
+      <li><strong>冗余字段可重建</strong>：Milvus 里的 dept/acl/version 以 MySQL 为准，重建任务全量覆盖，不允许手工单边修改</li>
+      <li><strong>审计与缓存</strong>：chunk 带来源/页码/章节/版本/hash，回答存引用快照；embedding 缓存 key 必须拼 model_ver + chunker_ver，否则换模型后命中旧向量</li>
+    </ol>
+    <p class="core"><strong>关键认知</strong>：一致性不是"有没有延迟"，而是"延迟期间会不会读到脏数据"——版本软切换保证了不会。双写延迟窗口靠 outbox + 版本指针收敛到秒级。</p>
+
+    <h2 id="s5">5 · 可观测性与可评测性（核心）</h2>
+    <p class="core"><strong>这两件事是整个方案的胜负手。</strong>没有它们，前面所有选型都只是"看起来合理"，无法证明有效，出了问题也无法定位。RAG 系统的迭代本质是"度量 → 归因 → 改动 → 再度量"的循环。</p>
+
+    <h3>5.1 两个问题的分工</h3>
+    <table>
+      <thead><tr><th style="width:14%"></th><th>可观测性 Observability</th><th>可评测性 Evaluability</th></tr></thead>
+      <tbody>
+        <tr><td><strong>回答的问题</strong></td><td><strong>这一次</strong>为什么答错？</td><td><strong>整体</strong>质量如何？这次改动是进步还是退步？</td></tr>
+        <tr><td><strong>粒度</strong></td><td>单次请求的个案诊断</td><td>批量样本的统计度量</td></tr>
+        <tr><td><strong>触发</strong></td><td>用户点踩 / 线上 bad case / 投诉</td><td>发版前回归 / 定期质检 / 方案对比</td></tr>
+        <tr><td><strong>产出</strong></td><td>定位到具体环节（召回/重排/截断/模型）</td><td>一个可比较的分数（Recall、Faithfulness…）</td></tr>
+        <tr><td><strong>缺了会怎样</strong></td><td>只会救火，永远不会根治</td><td>凭感觉调参，改完不知道变好还是变坏</td></tr>
+      </tbody>
+    </table>
+    <p class="lead"><strong>闭环关系</strong>：线上观测发现 bad case → 沉淀进评测集 → 评测驱动定向改动 → 改动上线 → 观测验证效果。两者缺一，循环就断了。</p>
+
+    <h3>5.2 可观测性：全链路 trace 埋点</h3>
+    <p><strong>核心动作</strong>：每次问答生成 <span class="inline-code">trace_id</span>，贯穿所有阶段，每阶段记录输入、输出、耗时、关键中间量。答错时能完整回放。</p>
+    <pre>qa_trace(
+  trace_id PK, user_id, dept, query, ts,
+  rewrite(stage),            # query 改写前后
+  recall_bm25(stage),        # Milvus sparse / BM25 的 top50 chunk_id + score
+  recall_vec(stage),         # Milvus dense 的 top50 chunk_id + score
+  fuse(stage),               # RRF 融合后排序
+  rerank(stage),             # rerank 前后排名 + score
+  truncate(stage),           # 送入 LLM 的 chunk_id + 上下文 token 数
+  prompt(stage),             # 完整 prompt（脱敏）
+  generate(stage),           # 模型输出 + prompt/completion token + 耗时
+  cite(stage),               # 引用快照 chunk_id 列表
+  answer, feedback, latency_breakdown
+)</pre>
+    <ul>
+      <li><strong>全量留存，不采样</strong>：千人次/天完全可承受，bad case 不可预测，采样必然漏掉关键证据</li>
+      <li><strong>脱敏</strong>：query/answer/prompt 存脱敏后文本，满足企业合规</li>
+      <li><strong>耗时分解</strong>：每个阶段单独计时，P99 慢在哪一层一眼可见（尤其能区分是 MySQL 读指针慢还是 Milvus 检索慢）</li>
+      <li><strong>存储</strong>：MySQL 的 JSON 字段即可，与元信息同库</li>
+    </ul>
+
+    <h3>5.3 五层归因漏斗（答错后逐层排除）</h3>
+    <table>
+      <thead><tr><th>层</th><th>判定问题</th><th>trace 证据</th><th>失败归因</th><th>修复方向</th></tr></thead>
+      <tbody>
+        <tr><td>L1 召回</td><td>标准 chunk 在召回集里吗？</td><td>召回 top50 的 chunk_id</td><td>否 → 切片/embedding 问题</td><td>改切片粒度、query 改写、换 embedding</td></tr>
+        <tr><td>L2 重排</td><td>rerank 后它还在前列吗？</td><td>rerank 前后排名与分数</td><td>否 → rerank 模型问题</td><td>换 rerank 模型、调 topK 候选数</td></tr>
+        <tr><td>L3 截断</td><td>它进了最终 Top5 吗？</td><td>实际送入 LLM 的 chunk_id</td><td>否 → 截断问题</td><td>调 K、扩上下文预算、加压缩</td></tr>
+        <tr><td>L4 上下文</td><td>prompt 里它位置好吗？</td><td>prompt 全文 + chunk 位置</td><td>否 → lost in the middle</td><td>关键信息前置、重排上下文顺序</td></tr>
+        <tr><td>L5 生成</td><td>证据齐了仍然答错？</td><td>prompt + 输出 + 引用快照</td><td>是 → 模型/prompt 问题</td><td>改 prompt 指令、换模型、强化拒答</td></tr>
+      </tbody>
+    </table>
+    <p class="note">五层都通过仍答错 → 检查评测集标注是否有误，或问题本身超出知识库范围（应正确拒答）。</p>
+
+    <h3>5.4 可评测性：评测集与指标体系</h3>
+    <p><strong>评测集设计</strong>（P0 就建，50–100 条起步）：</p>
+    <table>
+      <thead><tr><th>维度</th><th>要求</th></tr></thead>
+      <tbody>
+        <tr><td>覆盖分层</td><td>单跳事实、多跳推理、表格数据、否定/排除、无答案拒答，每类 ≥ 10 条</td></tr>
+        <tr><td>标注内容</td><td>每条含 query + gold chunk_id + 标准答案要点</td></tr>
+        <tr><td>来源</td><td>真实高频问题优先 + 人工构造边界 case；bad case 自动回流</td></tr>
+        <tr><td>隔离</td><td>测试集与 prompt/文档调优过程隔离，防止过拟合</td></tr>
+      </tbody>
+    </table>
+    <p><strong>分层指标：</strong></p>
+    <table>
+      <thead><tr><th>层</th><th>指标</th><th>测量方式</th></tr></thead>
+      <tbody>
+        <tr><td>检索</td><td>Recall@5 / Recall@20、MRR、NDCG@5</td><td>有 gold chunk 即可自动算，无需 LLM</td></tr>
+        <tr><td>生成</td><td>Faithfulness（引用是否支撑答案）、Answer Relevancy</td><td>ragas 自动评测 + 人工抽检</td></tr>
+        <tr><td>系统</td><td>拒答正确率、幻觉率、延迟 P50/P99、单次成本</td><td>评测集 + 生产 trace 聚合</td></tr>
+      </tbody>
+    </table>
+    <p class="core"><strong>回归门禁</strong>：每次改切片策略 / 换模型 / 调 prompt，自动跑一遍评测集，<strong>指标不退步才允许发版</strong>（CI 化）。这是把"我觉得变好了"变成"Recall@5 从 78% 升到 86%"的唯一办法。</p>
+    <table>
+      <thead><tr><th>指标</th><th>目标</th><th>测量方式</th></tr></thead>
+      <tbody>
+        <tr><td>检索命中率 Recall@5</td><td>≥ 85%</td><td>自建 50–100 条 QA 评测集</td></tr>
+        <tr><td>引用正确率</td><td>≥ 90%</td><td>人工抽检回答引用的 chunk 是否支持结论</td></tr>
+        <tr><td>幻觉率</td><td>≤ 5%</td><td>评测集中"知识库无答案"的问题应正确拒答</td></tr>
+        <tr><td>检索延迟 P99</td><td>&lt; 300ms</td><td>trace 埋点聚合</td></tr>
+        <tr><td>端到端回答延迟</td><td>&lt; 3s</td><td>trace 埋点聚合</td></tr>
+      </tbody>
+    </table>
+
+    <h3>5.5 观测/评测工具选型</h3>
+    <table>
+      <thead><tr><th>方案</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td><strong>Langfuse（开源自部署）</strong></td><td class="pick">✅ 推荐：一个组件覆盖 trace 可视化、prompt 管理、评测集与人工标注；Docker 自部署，数据不出内网</td></tr>
+        <tr><td>自建 trace 表 + ragas</td><td>也可行，零新组件，但归因看板/标注界面要自己写</td></tr>
+        <tr><td>纯 OpenTelemetry / Jaeger</td><td class="no">不选：对 RAG 语义（chunk、引用、gold）无感知，调试价值低</td></tr>
+        <tr><td><strong>切换阈值</strong></td><td class="trigger">trace 量 &gt; 10 万/天、需要多团队共享标注与看板时升级专业平台</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="s6">6 · 切换触发条件总表（速查）</h2>
+    <table>
+      <thead><tr><th>当前选型</th><th>切换到</th><th>触发条件</th></tr></thead>
+      <tbody>
+        <tr><td>自研轻量版</td><td>RAGFlow</td><td>团队 1 人 + 2 周上线硬期限；或需要复杂 Agent 工作流且自研 ROI 低</td></tr>
+        <tr><td>Milvus standalone</td><td>Milvus Cluster (K8s)</td><td>单 collection &gt; 1 亿向量；峰值 QPS 数百以上；standalone 单机资源打满</td></tr>
+        <tr><td>Milvus</td><td>pgvector（退回单库）</td><td class="trigger">向量长期 &lt; 100 万且不增长；团队无力维护 etcd/对象存储；要求元信息与向量强事务同提交</td></tr>
+        <tr><td>MySQL 8.0</td><td>PostgreSQL</td><td class="trigger">要在关系库内直接做向量检索；复杂 JSON/高级 SQL 成瓶颈；公司基建只提供 PG</td></tr>
+        <tr><td>BGE-M3 本地</td><td>云端 Embedding API</td><td>中文效果不达标；无 GPU 且 CPU 太慢；合规允许外传</td></tr>
+        <tr><td>本地 Rerank</td><td>API Rerank</td><td>本地延迟 &gt; 500ms；QPS 打满算力</td></tr>
+        <tr><td>复用企业平台网关</td><td>薄适配层 / 直连</td><td class="trigger">平台无 OpenAI 兼容端点（加适配层，非自建网关）；平台长期无 SLA 且不可用（评估直连）</td></tr>
+        <tr><td>钉钉登录</td><td>企微 / 飞书登录</td><td class="trigger">企业弃用钉钉改用其他 IM；替换 3.11 身份层即可，RAG 链路与 JWT 里的 dept/acl 权限模型不变</td></tr>
+        <tr><td>双消费方（员工 /chat + 中台 /search）</td><td>只服务员工前端</td><td class="trigger">中台无 MCP/HTTP 调用能力时，退化为仅内部问答</td></tr>
+        <tr><td>手写 Pipeline</td><td>LangChain</td><td>需要复杂多 Agent 编排</td></tr>
+        <tr><td>React 18 + Vite 7</td><td>—（已拍板）</td><td class="trigger">无切换阈值；仅当完全无前端资源时可临时 Streamlit 验证 P0</td></tr>
+        <tr><td>自建 trace/评测</td><td>Langfuse 专业平台</td><td class="trigger">trace &gt; 10 万/天；需要多团队共享标注看板</td></tr>
+        <tr><td>outbox 内存队列</td><td>Kafka / Redis Streams</td><td>任务积压、多 worker 分布式消费、严格削峰</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="s7">7 · 实施路线</h2>
+    <table>
+      <thead><tr><th>阶段</th><th>周期</th><th>内容</th><th>验收</th></tr></thead>
+      <tbody>
+        <tr><td>P0</td><td>1 周</td><td>Docker Compose 起 MySQL 8 + Milvus standalone；PDF 单格式 + 固定切片 + dense 召回 + <strong>经平台网关</strong>带引用回答；<strong>trace 埋点（与平台 trace_id 打通）+ 50 条 QA 集 + 基线指标</strong>；<span class="inline-code">/chat</span> 会话页骨架；<strong>钉钉 OAuth2 登录 + userId→部门 JWT</strong></td><td>端到端跑通，双写入库成功，单问可回放归因，单次成本可查，钉钉登录可用</td></tr>
+        <tr><td>P1</td><td>1 周</td><td>结构切片 + dense/sparse 混合召回 + Rerank + 权限过滤（scalar field）+ 版本化 + alias 预案；<strong>五层归因看板 + 评测回归门禁</strong>；<span class="inline-code">/knowledge</span> 上传 + 切片可视化</td><td>命中率/引用正确率达标，发版有门禁，管理员可自助上传与看切片</td></tr>
+        <tr><td>P2</td><td>1 周</td><td>多格式 + OCR + outbox 一致性压测 + <strong>Milvus 故障重建演练</strong> + 审计 + 评测自动化 + bad case 回流；<span class="inline-code">/admin</span> 权限配置界面</td><td>指标可复现；模拟 Milvus 数据丢失可从 MySQL 完整重建</td></tr>
+        <tr><td>P3</td><td>可选</td><td>单文档 Wiki 编译 / Agentic 多轮检索 / Milvus Cluster；<strong><span class="inline-code">/search</span> 封装 MCP 工具供中台 Agent 调用</strong></td><td>由 P2 数据决定；MCP 以中台实际接入排期为准，不阻塞 P0–P2</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="s8">8 · 风险与克制</h2>
+    <table>
+      <thead><tr><th>风险</th><th>应对</th></tr></thead>
+      <tbody>
+        <tr><td><strong>双写一致性窗口</strong></td><td class="trigger">outbox + 版本指针软切换；P2 专门做一致性压测与故障演练</td></tr>
+        <tr><td>Milvus 组件运维（etcd/对象存储）</td><td>standalone 起步，监控 + 备份 SOP；团队先熟悉再谈 Cluster</td></tr>
+        <tr><td>解析质量占 60% 工作量</td><td>P1 就投入结构切片，表格单独转 Markdown</td></tr>
+        <tr><td>过度设计（一上来做知识编译/Agentic）</td><td>先用 P2 数据证明基础版不够，再上</td></tr>
+        <tr><td>权限过滤泄露</td><td>钉钉 userId→部门→JWT，dept/acl 冗余进 Milvus 在检索阶段过滤，不能生成后过滤</td></tr>
+        <tr><td>钉钉通讯录被限流 / 延迟</td><td>登录时同步部门落 MySQL，问答只读本地 user 表与 JWT，不实时调钉钉；定时任务增量同步组织变更</td></tr>
+        <tr><td>版本机制后补代价极高</td><td>第一天就给 chunk 打 version + lineage 字段</td></tr>
+        <tr><td>只做功能不做观测/评测</td><td>trace 埋点与评测集与 P0 同步上线；没有度量就不能发版</td></tr>
+        <tr><td>MCP 化后 Agent 调用量上涨打满 Milvus</td><td class="trigger"><span class="inline-code">/search</span> 单独设 QPS 上限；dept/acl 由中台 on-behalf-of 令牌签发，Agent 不得自填</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="s9">9 · 决策状态</h2>
+    <p><strong>已拍板</strong></p>
+    <ul class="done-list">
+      <li><strong>方向</strong>：A · 内部知识助手（不做对外客服）</li>
+      <li><strong>存储</strong>：MySQL 8 存元信息 + Milvus standalone 存向量（v0.3 翻转；团队技能栈 + 扩展预留优先于最少组件）</li>
+      <li><strong>前端</strong>：React 18 + Vite 7，参考 RAGFlow 布局信息架构，不抄重型依赖</li>
+      <li><strong>可观测/可评测</strong>：列为核心，从 P0 同步建设</li>
+      <li><strong>关系库</strong>：MySQL 8（不承担全文检索，检索全在 Milvus）</li>
+      <li><strong>模型来源</strong>：复用企业 AI 平台网关（OpenAI 兼容端点接入），不自建 LiteLLM；Embedding/Rerank 本地常驻（v0.4 拍板）</li>
+      <li><strong>企业身份</strong>：钉钉登录（端内免登 + 端外 OAuth2 扫码），userId 映射部门写入 JWT，权限在召回阶段过滤（v0.5 拍板）</li>
+      <li><strong>前端形态</strong>：一个 React 应用四页（<span class="inline-code">/chat</span> P0 / <span class="inline-code">/knowledge</span> P1 / <span class="inline-code">/eval</span> P1–P2 / <span class="inline-code">/admin</span> P2），一个端口，不单独起服务（v0.6 拍板）</li>
+      <li><strong>对外服务</strong>：RAG 作为中台的上下文供应层——员工走 <span class="inline-code">/chat</span>，中台 Agent 走 <span class="inline-code">/search</span> + MCP 工具；只供带引用的 chunk 不生成答案，权限透传 + trace 关联（v0.6 拍板）</li>
+    </ul>
+    <p><strong>待拍板</strong></p>
+    <ol class="decision-list">
+      <li><strong>起步范围</strong>：P0 直接搭骨架 vs 先定评测集和目录规范</li>
+    </ol>
+
+    <h2 id="appendix">附录 · RAGFlow 参考价值来源</h2>
+    <ul>
+      <li>GitHub: <a href="https://github.com/infiniflow/ragflow">https://github.com/infiniflow/ragflow</a>（95k star, Apache-2.0, Go, 1.0 发布于 2026-11-06）</li>
+      <li>1.0 架构博客: <a href="https://ragflow.io/blog/announcing-ragflow-1.0-beyond-rag-toward-an-agent-native-database">ragflow.io/blog · Announcing RAGFlow 1.0</a></li>
+      <li>0.27 Agentic Retrieval: <a href="https://ragflow.io/blog/ragflow-0.27-knowledge-compilation-and-agentic-retrieval">ragflow.io/blog · RAGFlow 0.27</a></li>
+    </ul>
+    <p class="note">注：官方宣称的 token 节省数据（命中时 90%+、FRAMES 上 30–40%）为官方自测，未经独立验证，仅作方向性参考。</p>
+
+    <footer>
+      企业内部 RAG 智能问答系统技术方案 · v0.6 · MySQL + Milvus · 复用平台网关 · 钉钉登录 · 双消费方 · 方向 A · 2026-12-16
+    </footer>
+  </main>
+</div>
+</body>
+</html>

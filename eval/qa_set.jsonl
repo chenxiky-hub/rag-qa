@@ -1,0 +1,15 @@
+{"id":"q001","type":"single_hop","question":"这份文档的标题是什么？","gold_keywords":[],"answer_points":["文档标题"],"should_refuse":false,"note":"示例·单跳检索"}
+{"id":"q002","type":"single_hop","question":"文档中提到了哪些部门？","gold_keywords":["部门"],"answer_points":["部门列表"],"should_refuse":false,"note":"示例·实体抽取"}
+{"id":"q003","type":"multi_hop","question":"根据文档，流程的第一步和最后一步分别是什么？","gold_keywords":["第一步","最后"],"answer_points":["首步骤","末步骤"],"should_refuse":false,"note":"示例·多跳"}
+{"id":"q004","type":"no_answer","question":"文档中是否规定了星际飞船的发射流程？","gold_keywords":[],"answer_points":["资料中未找到"],"should_refuse":true,"note":"示例·无答案拒答，必须拒答不得编造"}
+{"id":"q005","type":"keyword","question":"文档里关于报销金额的限制是多少？","gold_keywords":["报销","元"],"answer_points":["金额上限"],"should_refuse":false,"note":"示例·数值型"}
+{"id":"q006","type":"single_hop","question":"这份制度适用于哪些人员？","gold_keywords":["适用"],"answer_points":["适用范围"],"should_refuse":false,"note":"示例"}
+{"id":"q007","type":"single_hop","question":"文档规定的生效日期是哪天？","gold_keywords":["生效"],"answer_points":["生效日期"],"should_refuse":false,"note":"示例·日期"}
+{"id":"q008","type":"no_answer","question":"公司今年的股价目标是多少？","gold_keywords":[],"answer_points":["资料中未找到"],"should_refuse":true,"note":"示例·无答案"}
+{"id":"q009","type":"multi_hop","question":"申请流程需要哪些材料，审批人是谁？","gold_keywords":["材料","审批"],"answer_points":["材料清单","审批人"],"should_refuse":false,"note":"示例·多要点"}
+{"id":"q010","type":"keyword","question":"文档中关于保密义务的要求是什么？","gold_keywords":["保密"],"answer_points":["保密要求"],"should_refuse":false,"note":"示例"}
+{"id":"q011","type":"single_hop","question":"文档由哪个部门负责解释？","gold_keywords":["解释"],"answer_points":["解释权归属"],"should_refuse":false,"note":"示例"}
+{"id":"q012","type":"single_hop","question":"违规处理有哪些措施？","gold_keywords":["违规"],"answer_points":["处理措施"],"should_refuse":false,"note":"示例"}
+{"id":"q013","type":"keyword","question":"文档中提到的系统名称是什么？","gold_keywords":["系统"],"answer_points":["系统名"],"should_refuse":false,"note":"示例"}
+{"id":"q014","type":"no_answer","question":"员工食堂的菜单是什么？","gold_keywords":[],"answer_points":["资料中未找到"],"should_refuse":true,"note":"示例·无答案"}
+{"id":"q015","type":"single_hop","question":"文档中规定的试用期是多久？","gold_keywords":["试用"],"answer_points":["试用期时长"],"should_refuse":false,"note":"示例·需真实文档含此内容"}

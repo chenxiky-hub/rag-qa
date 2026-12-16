@@ -1,0 +1,15 @@
+{
+  "recall_at_k": 1.0,
+  "citation_rate": 1.0,
+  "cases": 14,
+  "baseline_ci": {
+    "recall_at_k": [
+      0.7847,
+      1.0
+    ],
+    "citation_rate": [
+      0.7847,
+      1.0
+    ]
+  }
+}

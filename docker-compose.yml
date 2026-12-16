@@ -1,0 +1,157 @@
+# 生产编排：MySQL 8（真相源）+ Milvus standalone（派生索引）+ FastAPI 应用 + React/nginx
+# 敏感值一律从 .env 读取，本文件不含任何凭证字面量。
+# 启动：docker compose up -d --build   验证：docker compose ps && curl localhost/health
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: rag-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?必须设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DB:-rag_qa}
+      MYSQL_USER: ${MYSQL_USER:-rag}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?必须设置 MYSQL_PASSWORD}
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"   # 仅本机暴露，不对外网
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./backups:/backups
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --max_connections=300
+    networks: [ragnet]
+    deploy:
+      resources:
+        limits: { cpus: '2', memory: 4G }
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  milvus-etcd:
+    image: quay.io/coreos/etcd:v3.5.14
+    container_name: rag-milvus-etcd
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls=http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - milvus_etcd:/etcd
+    networks: [ragnet]
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  milvus:
+    image: milvusdb/milvus:v2.4.10
+    container_name: rag-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    ports:
+      - "127.0.0.1:${MILVUS_PORT:-19530}:19530"
+    environment:
+      ETCD_ENDPOINTS: milvus-etcd:2379
+      COMMON_STORAGETYPE: local
+    depends_on:
+      milvus-etcd: { condition: service_healthy }
+    volumes:
+      - milvus_data:/var/lib/milvus
+    networks: [ragnet]
+    deploy:
+      resources:
+        limits: { cpus: '2', memory: 6G }
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag-app
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      STORAGE_BACKEND: mysql_milvus
+      MYSQL_HOST: mysql
+      MILVUS_URI: http://milvus:19530
+      STRICT_PRODUCTION: "true"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      mysql: { condition: service_healthy }
+      milvus: { condition: service_healthy }
+    volumes:
+      - app_data:/app/data
+      - ./backups:/backups:ro
+      - ./eval:/app/eval:ro
+    networks: [ragnet]
+    deploy:
+      resources:
+        limits: { cpus: '2', memory: 4G }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: rag-web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-80}:80"
+    depends_on:
+      app: { condition: service_healthy }
+    networks: [ragnet]
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+
+  # 每日 trace 归档 + MySQL 备份（运维自动化，见 scripts/cron_jobs.sh）
+  cron:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: rag-cron
+    restart: unless-stopped
+    working_dir: /app
+    env_file: .env
+    environment:
+      MYSQL_HOST: mysql
+      PYTHONPATH: /app
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./backups:/app/backups
+    networks: [ragnet]
+    depends_on:
+      app: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["while true; do /app/scripts/cron_jobs.sh; sleep 86400; done"]
+    deploy:
+      resources:
+        limits: { cpus: '0.2', memory: 256M }
+
+networks:
+  ragnet:
+    driver: bridge
+
+volumes:
+  mysql_data:
+  milvus_data:
+  milvus_etcd:
+  app_data:

@@ -1,0 +1,24 @@
+# P0 骨架依赖（Python 3.11+，已在 3.13 验证）
+# 核心
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+python-multipart>=0.0.9          # /upload 文件上传
+httpx>=0.27,<1.0                 # 平台网关调用
+PyJWT>=2.8,<3.0                  # JWT 签发/解析
+
+# 文档解析（P0 仅 PDF）
+pymupdf>=1.24,<2.0
+
+# Embedding（local 模式才需要；hash 模式零依赖）
+# 首次加载 BGE-M3 会联网下载 ~2GB，生产建议预置模型到 MODEL_PATH
+sentence-transformers>=3.0,<5.0
+
+# 存储：memory 模式用标准库 sqlite3 + numpy；生产模式才需要下面两个
+numpy>=1.26,<3.0
+pymysql>=1.1,<2.0                # MySQL 8
+pymilvus>=2.4,<3.0               # Milvus standalone
+
+# 评测
+# ragas>=0.2  # P2 再引入，P0 基线脚本用纯 Python 算命中率

@@ -1,0 +1,120 @@
+"""Pydantic 数据模型：API 契约 + 领域对象。"""
+from __future__ import annotations
+from datetime import datetime
+from typing import Any, Optional
+from pydantic import BaseModel, Field
+
+
+# ---------- 鉴权 ----------
+class UserContext(BaseModel):
+    """从 JWT 解析出的用户身份，dept 支持多部门（P1 修正后的数组模型）。"""
+    user_id: str
+    dept: list[str] = Field(default_factory=list)
+    acl: list[str] = Field(default_factory=list)
+    role: str = "user"
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserContext
+
+
+class DevLoginRequest(BaseModel):
+    user_id: Optional[str] = None
+    dept: Optional[list[str]] = None
+
+
+class DingTalkLoginRequest(BaseModel):
+    code: str                       # 端内免登 code 或端外 OAuth2 code
+    source: str = "in_app"          # in_app | browser
+
+
+# ---------- 入库 ----------
+class IngestResponse(BaseModel):
+    doc_id: str
+    version: int
+    chunk_count: int
+    status: str
+    message: str = ""
+
+
+class DocInfo(BaseModel):
+    doc_id: str
+    current_version: int
+    status: str
+    title: str
+    dept: list[str] = Field(default_factory=list)
+
+
+# ---------- 检索 ----------
+class ChunkHit(BaseModel):
+    chunk_id: str
+    doc_id: str
+    text: str
+    score: float
+    page: int = 0
+    section: str = ""
+    source_doc: str = ""
+
+
+class SearchRequest(BaseModel):
+    """给中台 Agent 调用的知识工具入参（P3 封装 MCP 用）。"""
+    query: str
+    top_k: int = 10
+    dept: list[str] = Field(default_factory=list)   # 中台 on-behalf-of 透传
+    acl: list[str] = Field(default_factory=list)
+    trace_id: Optional[str] = None
+
+
+class SearchResponse(BaseModel):
+    chunks: list[ChunkHit]
+    trace_id: str
+
+
+# ---------- 问答 ----------
+class ChatRequest(BaseModel):
+    query: str
+    session_id: Optional[str] = None
+    trace_id: Optional[str] = None   # 与平台/Agent 共用，保证归因链不断
+
+
+class Citation(BaseModel):
+    marker: str                      # [1] [2]
+    chunk_id: str
+    doc_id: str
+    source_doc: str
+    page: int
+    section: str
+    text: str                        # 引用快照：存命中时的原文
+
+
+class CostInfo(BaseModel):
+    """单次问答成本，可与平台网关账本对账。"""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated_cost_cny: float = 0.0
+    model: str = ""
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    trace_id: str
+    cost: CostInfo = Field(default_factory=CostInfo)
+    latency_ms: dict[str, int] = Field(default_factory=dict)
+
+
+# ---------- trace 回放 ----------
+class TraceRecord(BaseModel):
+    trace_id: str
+    user_id: str
+    dept: list[str]
+    query: str
+    ts: datetime
+    stages: dict[str, Any] = Field(default_factory=dict)
+    answer: str = ""
+    feedback: Optional[str] = None
+    latency_breakdown: dict[str, int] = Field(default_factory=dict)
+    cost: dict[str, Any] = Field(default_factory=dict)
