@@ -81,8 +81,8 @@ export default function Knowledge({ dept }) {
           <label className="lbl">可见部门（逗号分隔，多部门用数组）</label>
           <input className="inp" value={deptInput} onChange={e => setDeptInput(e.target.value)} />
           <label className="file-btn">
-            {busy ? '处理中…' : '选择 PDF / TXT / MD'}
-            <input type="file" accept=".pdf,.txt,.md" onChange={onUpload} disabled={busy} />
+            {busy ? '处理中…' : '选择 PDF / TXT / MD / Word / Excel / PPT'}
+                      <input type="file" accept=".pdf,.txt,.md,.text,.docx,.xlsx,.pptx" onChange={onUpload} disabled={busy} />
           </label>
           <p className="hint">同文件名重复上传会产生新版本，检索只认 current_version；
             旧版归档可回滚。切片在召回阶段按部门过滤，不会在生成后过滤。</p>

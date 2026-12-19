@@ -91,7 +91,7 @@ app/            # 后端
   store.py      #   MemoryStore / MySQLMilvusStore（线程安全+断线重连）
   compiler.py   #   知识编译（规则版 wiki，双写一致）
   production.py #   限流/熔断/降级/JSON结构化日志/请求ID
-  ingest.py     #   PDF/TXT 解析→切片→三层hash→双写→版本软切换
+      ingest.py     #   PDF/Word/Excel/PPT/TXT 解析→切片→三层hash→双写→版本软切换
   governance.py #   五层归因 trace + 成本计量
   generate.py   #   OpenAI 兼容网关 client + 带引用生成
   auth.py       #   JWT + 钉钉双入口

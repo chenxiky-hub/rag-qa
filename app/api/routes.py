@@ -183,8 +183,9 @@ async def upload(
     if user.role not in ("admin", "knowledge_admin"):
         raise HTTPException(403, "仅知识管理员可上传文档")
     lower = (file.filename or "").lower()
-    if not any(lower.endswith(ext) for ext in (".pdf", ".txt", ".md", ".text")):
-        raise HTTPException(400, "仅支持 PDF / TXT / MD（P2 扩展 docx/xlsx）")
+    if not any(lower.endswith(ext) for ext in
+               (".pdf", ".txt", ".md", ".text", ".docx", ".xlsx", ".pptx")):
+        raise HTTPException(400, "仅支持 PDF / TXT / MD / Word(docx) / Excel(xlsx) / PPT(pptx)；扫描件 PDF 需 OCR(未启用)")
     data = await file.read()
     s = get_settings()
     if len(data) > s.max_upload_mb * 1024 * 1024:

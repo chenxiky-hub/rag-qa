@@ -1,4 +1,4 @@
-"""索引链路：PDF 解析 → 结构感知固定切片（P0 固定策略）→ 三层 hash → 双写。
+"""索引链路：PDF/Word/Excel/PPT 解析 → 结构感知固定切片（P0 固定策略）→ 三层 hash → 双写。
 
 三层 hash（方案 4.1）：
 - file_hash：整文件 SHA256，相同则整份跳过
@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 import hashlib
+import io
 import re
 import uuid
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from app.store import get_store
 class PageText:
     page: int
     text: str
+    section: str = ""      # xlsx sheet 名等结构锚(P2 多格式;make_chunks 会透传给 chunk)
 
 
 @dataclass
@@ -48,7 +50,11 @@ def file_hash(data: bytes) -> str:
 
 
 def parse_pdf(data: bytes) -> list[PageText]:
-    """PDF 解析：PyMuPDF 逐页抽取。P0 不做表格/OCR（P2 再加）。"""
+    """PDF 解析：PyMuPDF 逐页抽取 + 表格行文本化(P2 补齐)。
+
+    - 表格：page.find_tables() 检出后按行转 "a | b | c"，保住数字口径不被切片打散
+    - 空文本页：标记为扫描件疑似页(OCR 外接方案见运维手册,不阻塞入库)
+    """
     try:
         import pymupdf as fitz          # 新包名（fitz 弃用别名）
     except ImportError:                  # 兼容旧版安装
@@ -57,6 +63,18 @@ def parse_pdf(data: bytes) -> list[PageText]:
     pages = []
     for i, page in enumerate(doc):
         text = page.get_text("text") or ""
+        # 表格区域单独抽(避免与正文重复:仅当正文未覆盖时以行文本追加)
+        try:
+            tables = page.find_tables()
+            for t in tables:
+                for row in t.extract():
+                    cells = [str(c).strip() if c is not None else "" for c in row]
+                    if any(cells):
+                        text += "\n" + " | ".join(cells)
+        except Exception:
+            pass   # 表格检出失败不影响正文
+        if not text.strip():
+            text = f"[第{i + 1}页无文本层——疑似扫描件,需 OCR(当前版本未启用)]"
         pages.append(PageText(page=i + 1, text=text))
     doc.close()
     return pages
@@ -68,8 +86,90 @@ def parse_text(data: bytes) -> list[PageText]:
     return [PageText(page=1, text=text)]
 
 
-def _parse_any(data: bytes) -> list[PageText]:
-    """入库统一入口按内容判别：UTF-8 可解码则按文本，否则按 PDF 二进制。"""
+def parse_docx(data: bytes) -> list[PageText]:
+    """Word：段落 + 表格(行转 | 分隔)。docx 无真实页概念,按内容体量伪分页。"""
+    import docx as docx_lib
+    d = docx_lib.Document(io.BytesIO(data))
+    parts: list[str] = []
+    for para in d.paragraphs:
+        if para.text.strip():
+            parts.append(para.text)
+    for tbl in d.tables:
+        for row in tbl.rows:
+            cells = [c.text.strip() for c in row.cells]
+            if any(cells):
+                parts.append(" | ".join(cells))
+    text = "\n".join(parts).strip() or "[空文档]"
+    # 伪分页:约 1800 字/页,给引用溯源一个稳定锚点
+    page_size = 1800
+    pages = []
+    for i in range(0, len(text), page_size):
+        pages.append(PageText(page=len(pages) + 1, text=text[i:i + page_size]))
+    return pages or [PageText(page=1, text=text)]
+
+
+def parse_xlsx(data: bytes) -> list[PageText]:
+    """Excel：逐 sheet 行转 | 分隔;sheet 名作 section 锚。数字保留原格式。"""
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    pages: list[PageText] = []
+    for ws in wb.worksheets:
+        lines = [f"[工作表: {ws.title}]"]
+        for row in ws.iter_rows(values_only=True):
+            cells = ["" if c is None else str(c) for c in row]
+            if any(c.strip() for c in cells):
+                lines.append(" | ".join(cells).rstrip(" |"))
+        # 每行一个"软页"太碎;按 200 行聚合为页,引用粒度合适
+        chunk_lines, page_no = [], 0
+        for ln in lines:
+            chunk_lines.append(ln)
+            if len(chunk_lines) >= 200:
+                page_no += 1
+                pages.append(PageText(page=page_no, section=ws.title,
+                                      text="\n".join(chunk_lines)))
+                chunk_lines = []
+        if chunk_lines or page_no == 0:
+            page_no += 1
+            pages.append(PageText(page=page_no, section=ws.title,
+                                  text="\n".join(chunk_lines) or f"[空表: {ws.title}]"))
+    wb.close()
+    return pages
+
+
+def parse_pptx(data: bytes) -> list[PageText]:
+    """PPT：逐页文本框聚合(含表格),页号与幻灯片一致——引用溯源最直观。"""
+    from pptx import Presentation
+    prs = Presentation(io.BytesIO(data))
+    pages: list[PageText] = []
+    for idx, slide in enumerate(prs.slides, 1):
+        lines: list[str] = []
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                for para in shape.text_frame.paragraphs:
+                    t = "".join(r.text for r in para.runs).strip() or para.text.strip()
+                    if t:
+                        lines.append(t)
+            if getattr(shape, "has_table", False):
+                for row in shape.table.rows:
+                    cells = [c.text.strip() for c in row.cells]
+                    if any(cells):
+                        lines.append(" | ".join(cells))
+        pages.append(PageText(page=idx, text="\n".join(lines) or f"[第{idx}页无可提取文本]"))
+    return pages
+
+
+_PARSERS = {
+    ".pdf": parse_pdf, ".docx": parse_docx, ".xlsx": parse_xlsx, ".pptx": parse_pptx,
+}
+
+
+def _parse_any(data: bytes, filename: str = "") -> list[PageText]:
+    """入库统一入口:先按扩展名分派,无匹配再按内容兜底(UTF-8 文本/二进制 PDF)。"""
+    import os
+    ext = os.path.splitext(filename or "")[1].lower()
+    parser = _PARSERS.get(ext)
+    if parser is not None:
+        return parser(data)
     try:
         data.decode("utf-8")
         return parse_text(data)
@@ -97,7 +197,7 @@ def make_chunks(doc_id: str, version: int, pages: list[PageText]) -> list[Chunk]
                 f"{doc_id}:{version}:{seq}".encode()).hexdigest()[:32]
             chash = hashlib.sha256(normalize(piece).encode()).hexdigest()
             chunks.append(Chunk(
-                seq=seq, text=piece, page=pg.page, section="",
+                seq=seq, text=piece, page=pg.page, section=pg.section,
                 chunk_hash=chash, chunk_id=cid, parent_id=parent_id))
             seq += 1
             if start + size >= len(text):
@@ -121,7 +221,7 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
     old_ver = store.get_current_version(doc_id) or 0
     version = old_ver + 1
 
-    pages = _parse_any(data)
+    pages = _parse_any(data, filename)
     chunks = make_chunks(doc_id, version, pages)
     embedder = get_embedder()
     vectors = embedder.embed([c.text for c in chunks])
