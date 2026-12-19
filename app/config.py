@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     top_k: int = 20
     context_token_budget: int = 2000
 
+    # ---- Rerank 精排(P1,方案 3.5)----
+    rerank_backend: str = "off"          # off | local
+    rerank_model_path: str = "models/bge-reranker-v2-m3"
+    rerank_device: str = "cpu"           # cpu | cuda
+    rerank_top_n: int = 5                # 精排后送入上下文的条数上限
+    rerank_candidates: int = 8           # 喂给精排器的候选上限(CPU 每+1 约+1.5s,质量损益集中在前几位)
+
     # ---- memory 存储 ----
     sqlite_path: str = "./data/rag_demo.db"
     embed_dim: int = 256                 # hash 模式维度；local BGE-M3 必须 1024

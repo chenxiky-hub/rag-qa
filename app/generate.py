@@ -82,6 +82,24 @@ SYSTEM_PROMPT = """你是企业内部知识助手。回答规则：
 3. 回答简洁、结构化。"""
 
 
+def estimate_tokens(text: str) -> int:
+    """粗估 token 数:中文按 1 字/1.5 tok、ASCII 按 4 字符/1 tok(预算用,不需精确)。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return int(cjk * 1.5 + other / 4) + 2
+
+
+def estimate_tokens(text: str) -> int:
+    """粗估 token 数:中文按 1 字/1.5 tok、ASCII 按 4 字符/1 tok(预算用,不需精确)。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
+    other = len(text) - cjk
+    return int(cjk * 1.5 + other / 4) + 2
+
+
 def build_prompt(query: str, hits: list[ChunkHit]) -> list[dict]:
     lines = []
     for i, h in enumerate(hits, 1):

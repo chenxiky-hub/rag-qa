@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 from typing import Any, Optional
+import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
@@ -285,10 +286,30 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
     )
     tracer.mark("fuse_rrf", top_k=s.top_k, fused=len(hits),
                 dense=len(hybrid["dense"]), sparse=len(hybrid["sparse"]))
-    # P1 将补齐：rerank（bge-reranker-v2-m3）阶段
-    tracer.mark("rerank", skipped=True, reason="rerank 模型本地常驻，P1 接入")
+    # L2 重排（方案 3.5 已落地）：交叉编码器精排 → rerank_top_n；
+    # off/模型未就绪时自动放行（trace 里 skipped=True 一眼可辨）
+    from app.rerank import get_reranker
+    t_rr = time.perf_counter()
+    cand = hits[: max(s.rerank_candidates, s.rerank_top_n)]   # CPU 延迟治理:精排只看头部候选
+    reranked, rr_info = get_reranker().rerank(req.query, cand, s.rerank_top_n)
+    hits = reranked
+    rr_info["elapsed_ms"] = round((time.perf_counter() - t_rr) * 1000, 1)
+    rr_info["candidates_capped"] = len(cand)
+    tracer.mark("rerank", chunk_ids=[h.chunk_id for h in hits], **rr_info)
+
+    # L3 截断（真执行）：按 token 预算从高分向下取——不再全量塞 prompt
+    from app.generate import estimate_tokens
+    _kept, _used = [], 0
+    for _h in reranked:
+        _t = estimate_tokens(_h.text)
+        if _kept and _used + _t > s.context_token_budget:
+            break            # 最高分的一条始终保留,避免空上下文
+        _kept.append(_h)
+        _used += _t
+    hits = _kept
     tracer.mark("truncate", chunk_ids=[h.chunk_id for h in hits],
-                token_budget=s.context_token_budget)
+                token_budget=s.context_token_budget, used_tokens=_used,
+                dropped=len(reranked) - len(_kept))
 
     # L5 生成（经平台网关或 mock）：熔断守卫 + 失败降级为纯检索，绝不整站 500
     degraded = False
@@ -351,8 +372,12 @@ def search(req: SearchRequest, request: Request = None, token: str = ""):
     store = get_store()
     vec = get_embedder().embed([req.query])[0]
     trace_id = req.trace_id or "search-" + user.user_id
-    hybrid = store.search_hybrid(req.query, vec, req.top_k, effective, trace_id)
-    return SearchResponse(chunks=hybrid["hits"], trace_id=trace_id)
+    hybrid = store.search_hybrid(req.query, vec, s.top_k, effective, trace_id)
+    hits = hybrid["hits"][: max(s.rerank_candidates, req.top_k)]
+    # 中台知识工具同样吃精排红利:相关度更高的候选在前,Agent 拼上下文质量更高
+    from app.rerank import get_reranker
+    reranked, _ = get_reranker().rerank(req.query, hits, len(hits))
+    return SearchResponse(chunks=reranked, trace_id=trace_id)
 
 
 # ---------------- 归因回放 ----------------
