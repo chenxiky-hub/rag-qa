@@ -1,8 +1,8 @@
 # 企业内部 RAG 智能问答系统 · 技术方案
 
 > 适用场景：千人以下企业内部知识库问答（方向 A · 内部知识助手）
-> 文档状态：v0.6（补前端四页排期；新增对外服务形态——RAG 作为中台上下文供应层）
-> 日期：2026-12-16
+> 文档状态：v0.7（/search 契约落地为令牌制——service JWT 分密钥 + act_as_*，请求体自填部门 403；v0.6 补前端四页排期；新增对外服务形态——RAG 作为中台上下文供应层）
+> 日期：2026-12-16（v0.7：2026-12-19）
 
 ---
 
@@ -282,14 +282,16 @@ flowchart TB
 **`/search` 接口定义（供中台/Agent 调用）**：
 
 ```
+POST /auth/service/login                       # P0 落地：先换 5 分钟短时效服务令牌
+Headers: X-Service-Secret: <SERVICE_SHARED_SECRET>
+Body: { "actor": "ai-platform", "act_as_dept": ["D01","D07"], "act_as_acl": ["doc:xxx"] }
+
 POST /search
-Headers: Authorization: Bearer <service_jwt>   # 中台服务身份，带终端用户声明（on-behalf-of）
+Headers: Authorization: Bearer <service_jwt>   # scope=service，act_as_* 即终端用户权限
 Body:
 {
   "query": "报销标准是什么",
   "top_k": 10,
-  "dept": ["D01","D07"],        # 终端用户部门，中台原样透传，不由 Agent 自填
-  "acl":  ["doc:xxx"],
   "trace_id": "tr-8f3a..."      # 与中台 Agent trace 同一个 ID
 }
 Return:
@@ -301,6 +303,7 @@ Return:
   "trace_id": "tr-8f3a..."
 }
 # 只返回候选 chunk + 引用元数据，不调用 LLM 生成答案
+# P0 安全约束（已实现）：请求体不得携带 dept/acl——权限只认令牌，带了一律 403
 ```
 
 **三个必须守住的接口契约**：

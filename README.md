@@ -29,7 +29,8 @@
 
 - **双路召回**：BGE-M3 语义（同义改写命中）+ BM25 关键词（精确形词），RRF 融合免调参
 - **权限隔离**：部门交集 + 文档级 ACL 两维度，在召回候选池阶段过滤（非生成后过滤）
-- **版本治理**：文档更新逻辑新增版本，`current_version` 指针软切换，旧向量 GC，alias 蓝绿原子切换
+- **中台服务身份**：`/auth/service/login` 换短时效 service JWT（与主 JWT 分密钥签发），`act_as_*` 声明终端用户权限；请求体自填部门默认 403（on-behalf-of，防越权）
+- **版本治理**：文档更新逻辑新增版本，`current_version` 指针软切换，alias 蓝绿原子切换，旧向量 GC 预留（P2）
 - **可观测**：每问一条 trace，五层归因证据（embed/召回双路/融合/截断/生成），P50/P99 聚合
 - **可评测**：评测集构建器 + Wilson 置信区间三态门禁（PASS/UNDETERMINED/FAIL）
 - **反馈闭环**：点踩 → bad case 池 → 评测集 → 定向优化 → 回归验证
@@ -70,6 +71,7 @@ cp .env.example .env
 
 ```bash
 python scripts/selftest_e2e.py          # 核心不变量 7 项
+python scripts/test_p0_security.py      # P0 安全：越权/伪造令牌/服务身份/归档 23 用例
 python scripts/test_platform.py         # LLM 网关联调（4 步：Key→模型→调用→端到端）
 python scripts/consistency_check.py     # MySQL↔Milvus 对账（漏投递/幽灵证据/长pending）
 python scripts/compile_wiki.py --all    # 知识编译
@@ -100,8 +102,9 @@ docs/           # 技术方案 / 部署与运维手册 / 部署快速开始
 ## 已验证状态
 
 - 全链路生产栈真实运行：MySQL 8 + Milvus + BGE-M3 + OpenAI 兼容网关 + 双路召回
-- 17 组回归自测全过（权限隔离零泄露 / 语义检索 / 双路 trace / 双写一致性 / 并发安全）
-- 生产机制实战验证过：alias 蓝绿切换、版本软切换+GC、MySQL 真相源重建 Milvus、断线重连
+- 17 组回归自测 + 23 组 P0 安全用例全过（权限隔离零泄露 / 越权声明 403 / 双向伪造令牌拒绝 / 双写一致性 / 并发安全）
+- 生产机制实战验证过：alias 蓝绿切换、版本软切换、断线重连；MySQL 重建 Milvus 的 dept 过滤契约已与检索对齐（完整演练：`rebuild_milvus.py --check`）
+- 旧向量 GC 尚未实现（P2）：切版本后旧 chunk 仍在 Milvus，`consistency_check.py` 会按 orphan 报出
 
 ## License
 
