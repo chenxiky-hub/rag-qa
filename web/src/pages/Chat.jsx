@@ -191,10 +191,19 @@ export default function Chat() {
           {cites.length === 0 ? <p className="hint">回答后显示命中的原文快照、页码与引用标记。</p> :
             cites.map(c => <div className="cite" key={c.chunk_id}>
               <div className="cite-mark">{c.marker} · {c.source_doc} p{c.page} · {c.section || '—'}</div>
+              {c.image_id && <>
+                <img src={`/api/images/${c.doc_id}/${c.image_id}.png?token=${getToken()}`}
+                  alt={c.image_id}
+                  style={{ maxWidth: '100%', maxHeight: 260, borderRadius: 8,
+                           border: '1px solid var(--line)', margin: '6px 0', cursor: 'zoom-in' }}
+                  onClick={e => {
+                    const el = e.target
+                    el.style.maxHeight = el.style.maxHeight === 'none' ? 260 : 'none'
+                    el.style.cursor = el.style.cursor === 'zoom-out' ? 'zoom-in' : 'zoom-out'
+                  }} />
+                <div className="hint">🖼 上图为此条引用对应的原文图片(点击放大/还原)</div>
+              </>}
               <div className="cite-text">{c.text}</div>
-              {c.image_id && <a className="hint" style={{ color: 'var(--brand)', cursor: 'pointer' }}
-                href={`/api/images/${c.doc_id}/${c.image_id}.png?token=${getToken()}`}
-                target="_blank" rel="noreferrer">🖼 查看原图</a>}
               <div className="cite-id">{c.chunk_id}</div>
             </div>)}
         </div>}
