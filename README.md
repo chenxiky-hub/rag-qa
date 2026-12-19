@@ -28,6 +28,7 @@
 ## 核心特性
 
 - **双路召回**：BGE-M3 语义（同义改写命中）+ BM25 关键词（精确形词），RRF 融合免调参
+- **Rerank 精排**：bge-reranker-v2-m3 交叉编码器（候选收口控 CPU 延迟）+ 上下文真截断（token 预算）；生产实测 prompt tokens -92%（8152→617）、引用从 20 条收敛到 2-3 条精准命中；**Admin 界面直改开关/候选数/预算，即时生效，切换自动预热**
 - **权限隔离**：部门交集 + 文档级 ACL 两维度，在召回候选池阶段过滤（非生成后过滤）
 - **中台服务身份**：`/auth/service/login` 换短时效 service JWT（与主 JWT 分密钥签发），`act_as_*` 声明终端用户权限；请求体自填部门默认 403（on-behalf-of，防越权）
 - **版本治理**：文档更新逻辑新增版本，`current_version` 指针软切换，alias 蓝绿原子切换，旧向量 GC 预留（P2）
@@ -72,6 +73,8 @@ cp .env.example .env
 ```bash
 python scripts/selftest_e2e.py          # 核心不变量 7 项
 python scripts/test_p0_security.py      # P0 安全：越权/伪造令牌/服务身份/归档 23 用例
+python scripts/test_rerank_wiring.py    # Rerank/截断接线：off 回退/截断记录/服务令牌 7 用例
+python scripts/test_store_hardening.py --mysql-only   # 存储加固：池并发/聚合/归档/failed态 9 用例(需MySQL)
 python scripts/test_platform.py         # LLM 网关联调（4 步：Key→模型→调用→端到端）
 python scripts/consistency_check.py     # MySQL↔Milvus 对账（漏投递/幽灵证据/长pending）
 python scripts/compile_wiki.py --all    # 知识编译
