@@ -10,12 +10,21 @@ export default function Admin({ mode }) {
   const [retentionInput, setRetentionInput] = useState('')
   const [passthrough, setPassthrough] = useState(false)
   const [savingCfg, setSavingCfg] = useState(false)
+  const [rrBackend, setRrBackend] = useState('off')
+  const [rrCand, setRrCand] = useState('')
+  const [rrTopN, setRrTopN] = useState('')
+  const [budgetInput, setBudgetInput] = useState('')
 
   async function loadConfig() {
     try {
       const c = await getConfig()
       setCfg(c); setPassthrough(!!c.allow_search_dept_passthrough)
       setRetentionInput(c.trace_retention_days != null ? String(c.trace_retention_days) : '')
+      if (c.rerank) {
+        setRrBackend(c.rerank.backend); setRrCand(String(c.rerank.candidates ?? ''))
+        setRrTopN(String(c.rerank.top_n ?? ''))
+      }
+      if (c.context_token_budget != null) setBudgetInput(String(c.context_token_budget))
     } catch (e) { /* 非 admin 角色会 403,静默 */ }
   }
   useEffect(() => { loadConfig() }, [])
@@ -50,6 +59,18 @@ export default function Admin({ mode }) {
       toast('密钥为空:请生成或输入一个强随机值', 'bad'); return
     }
     saveConfig(patch, '配置已保存并即时生效')
+  }
+
+  async function saveRerank() {
+    const patch = { rerank_backend: rrBackend }
+    const cand = parseInt(rrCand, 10), topn = parseInt(rrTopN, 10), bud = parseInt(budgetInput, 10)
+    if (Number.isFinite(cand) && cand !== cfg?.rerank?.candidates) patch.rerank_candidates = cand
+    if (Number.isFinite(topn) && topn !== cfg?.rerank?.top_n) patch.rerank_top_n = topn
+    if (Number.isFinite(bud) && bud >= 200 && bud !== cfg?.context_token_budget) patch.context_token_budget = bud
+    if (topn > cand) { toast('TopN 不能大于候选数', 'bad'); return }
+    saveConfig(patch, rrBackend === 'local' && cfg?.rerank?.backend !== 'local'
+      ? '已开启本地精排(模型后台加载约 30s,无需重启)'
+      : '精排配置已保存并即时生效')
   }
 
   async function archive() {
@@ -117,6 +138,42 @@ export default function Admin({ mode }) {
           <button onClick={saveAll} disabled={savingCfg || !cfg}>
             {savingCfg ? '保存中…' : '保存并即时生效'}</button>
           <span className="hint">无需重启后端;左侧运行模式状态 30 秒内自动刷新转绿</span>
+        </div>
+      </section>
+
+      <section className="card">
+        <h3>检索精排与上下文 <span className="hint">Rerank 延迟/质量平衡 · 界面直改 · 即时生效</span></h3>
+        <div className="row" style={{ gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span style={{ minWidth: 96 }}><b>精排后端</b></span>
+          <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="radio" checked={rrBackend === 'local'}
+              onChange={() => setRrBackend('local')} /> local(bge-reranker-v2-m3)
+          </label>
+          <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="radio" checked={rrBackend === 'off'}
+              onChange={() => setRrBackend('off')} /> off(关闭,只走 RRF 融合序)
+          </label>
+          {cfg?.rerank && <span className={cfg.rerank.ready ? 'ok' : 'warn'}>
+            {cfg.rerank.backend === 'local'
+              ? (cfg.rerank.ready ? '✓ 模型已就绪' : '⏳ 模型加载中(约 30s)…')
+              : '精排关闭'}</span>}
+        </div>
+        <div className="row" style={{ gap: 12, marginTop: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span>精排候选数</span>
+          <input className="inp" style={{ width: 70 }} value={rrCand}
+            onChange={e => setRrCand(e.target.value)} />
+          <span className="hint">CPU 每多 1 个约 +1.5s;8 是延迟/质量平衡点</span>
+          <span>送入 LLM 条数</span>
+          <input className="inp" style={{ width: 70 }} value={rrTopN}
+            onChange={e => setRrTopN(e.target.value)} />
+          <span>上下文预算(tokens)</span>
+          <input className="inp" style={{ width: 90 }} value={budgetInput}
+            onChange={e => setBudgetInput(e.target.value)} />
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <button onClick={saveRerank} disabled={savingCfg || !cfg}>
+            {savingCfg ? '保存中…' : '保存并即时生效'}</button>
+          <span className="hint">切 local 时模型后台预热,下一个问题自动用上;无需重启后端</span>
         </div>
       </section>
 

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -31,6 +32,25 @@ async def lifespan(app: FastAPI):
     log.info("service_start", extra={"backend": s.storage_backend,
                                     "modes": f"storage={s.storage_backend} embed={s.embed_backend} "
                                              f"llm={s.llm_backend} auth={s.auth_mode}"})
+
+    # Reranker 启动预热(后台线程):模型 2.1GB 加载 30s+,不能让第一个用户等。
+    # 注意 _LocalReranker 是懒加载——必须显式 _ensure_model() 才真正载入权重。
+    if s.rerank_backend == "local":
+        def _warmup():
+            try:
+                from app.rerank import get_reranker
+                rr = get_reranker()
+                t0 = time.perf_counter()
+                ensure = getattr(rr, "_ensure_model", None)
+                if ensure:
+                    ensure()
+                log.info("reranker_warmup_done",
+                         extra={"elapsed_s": round(time.perf_counter() - t0, 1),
+                                "backend": getattr(rr, "backend", "?")})
+            except Exception as e:
+                log.warning("reranker_warmup_failed", extra={"reason": str(e)[:200]})
+        threading.Thread(target=_warmup, name="rerank-warmup", daemon=True).start()
+
     yield
     log.info("service_stop", extra={"reason": "graceful shutdown"})
 

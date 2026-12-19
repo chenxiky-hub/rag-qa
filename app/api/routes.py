@@ -436,6 +436,12 @@ class ConfigUpdate(BaseModel):
     trace_retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
     rate_limit_qps: Optional[int] = Field(default=None, ge=1, le=10000)
     search_rate_limit_qps: Optional[int] = Field(default=None, ge=1, le=10000)
+    # --- Rerank 精排(P1 界面化)---
+    rerank_backend: Optional[str] = Field(default=None, pattern="^(off|local)$")
+    rerank_candidates: Optional[int] = Field(default=None, ge=1, le=20)
+    rerank_top_n: Optional[int] = Field(default=None, ge=1, le=20)
+    rerank_device: Optional[str] = Field(default=None, pattern="^(cpu|cuda)$")
+    context_token_budget: Optional[int] = Field(default=None, ge=200, le=16000)
 
 
 def _upsert_env(updates: dict) -> None:
@@ -466,12 +472,15 @@ def get_admin_config(request: Request = None, token: str = ""):
     if user.role not in ("admin", "service"):
         raise HTTPException(403, "仅管理员可查看运行配置")
     s = get_settings()
+    from app.rerank import reranker_status
     return {
         "service_shared_secret_set": bool(s.service_shared_secret),
         "allow_search_dept_passthrough": s.allow_search_dept_passthrough,
         "trace_retention_days": s.trace_retention_days,
         "rate_limit_qps": s.rate_limit_qps,
         "search_rate_limit_qps": s.search_rate_limit_qps,
+        "rerank": reranker_status(),
+        "context_token_budget": s.context_token_budget,
     }
 
 
@@ -491,6 +500,9 @@ def set_admin_config(body: ConfigUpdate, request: Request = None, token: str = "
     get_settings.cache_clear()          # 下次 get_settings() 读到新 .env
     from app.production import reset_limiters
     reset_limiters()                    # 限流器按新 QPS 重建
+    if "rerank_backend" in updates or "rerank_device" in updates:
+        from app.rerank import reset_reranker
+        reset_reranker()                # 精排器按新 backend/device 重建(下次请求生效)
     s = get_settings()
     log.info("config_updated", extra={"keys": sorted(updates), "by": user.user_id})
     return {"updated": sorted(updates), "config_issues": s.validate_production(),

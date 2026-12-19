@@ -22,17 +22,65 @@ from app.schemas import ChunkHit
 log = logging.getLogger("rag")
 
 
-@lru_cache
+_INSTANCE = None
+_LOCK = threading.Lock()
+
+
 def get_reranker():
-    """按 RERANK_BACKEND 返回精排器(off / local),进程内单例。"""
+    """按 RERANK_BACKEND 返回精排器(off / local),进程内单例(界面改配置后 reset)。"""
+    global _INSTANCE
+    if _INSTANCE is None:
+        with _LOCK:
+            if _INSTANCE is None:
+                s = get_settings()
+                if s.rerank_backend != "local":
+                    _INSTANCE = _OffReranker()
+                else:
+                    try:
+                        _INSTANCE = _LocalReranker(s.rerank_model_path, s.rerank_device)
+                    except Exception as e:   # 模型缺失/torch 异常:降级放行,不阻塞主链路
+                        log.warning("reranker_load_failed_degrade_off",
+                                    extra={"reason": str(e)[:200]})
+                        _INSTANCE = _OffReranker()
+    return _INSTANCE
+
+
+def reset_reranker() -> None:
+    """运行时配置直改后重建精排器(换 backend/设备即时生效)。
+
+    local 模式下 reset 会丢掉已加载的模型——立即后台重新预热,
+    避免"界面切回 local 后第一个用户等 30s 冷加载"。
+    """
+    global _INSTANCE
+    with _LOCK:
+        _INSTANCE = None
     s = get_settings()
-    if s.rerank_backend != "local":
-        return _OffReranker()
-    try:
-        return _LocalReranker(s.rerank_model_path, s.rerank_device)
-    except Exception as e:   # 模型缺失/torch 异常:降级放行,不阻塞主链路
-        log.warning("reranker_load_failed_degrade_off", extra={"reason": str(e)[:200]})
-        return _OffReranker()
+    if s.rerank_backend == "local":
+        def _warm():
+            try:
+                inst = get_reranker()
+                ensure = getattr(inst, "_ensure_model", None)
+                if ensure:
+                    ensure()
+                log.info("reranker_warmup_done",
+                         extra={"trigger": "config_change", "backend": "local"})
+            except Exception as e:
+                log.warning("reranker_warmup_failed", extra={"reason": str(e)[:200]})
+        threading.Thread(target=_warm, name="rerank-warmup-cfg", daemon=True).start()
+
+
+def reranker_status() -> dict:
+    """/admin/config GET 用:精排层运行态(是否就绪/模型/设备)。"""
+    s = get_settings()
+    inst = get_reranker()
+    return {
+        "backend": s.rerank_backend,
+        "ready": getattr(inst, "_model", None) is not None or inst.backend == "off",
+        "model": s.rerank_model_path if s.rerank_backend == "local" else None,
+        "device": s.rerank_device if s.rerank_backend == "local" else None,
+        "candidates": s.rerank_candidates,
+        "top_n": s.rerank_top_n,
+    }
 
 
 class _OffReranker:
