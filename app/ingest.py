@@ -264,9 +264,20 @@ def _ingest_images_background(doc_id: str, version: int, data: bytes,
         elif filename.lower().endswith(".pptx"):
             images = _extract_images_pptx(data)
         elif filename.lower().endswith(".pdf"):
-            empty_pages = {p.page for p in pages
-                           if p.text.startswith("[第") and "疑似扫描件" in p.text}
-            images = _render_pdf_pages(data, empty_pages) if empty_pages else []
+            # 两类页需要渲染成图:①无文字层(扫描/设计页) ②有文字但有大量
+            # 矢量图形(mermaid 架构图/流程图——文字标签会被切成散文本,图形结构丢失)
+            import pymupdf as _fitz
+            _doc = _fitz.open(stream=data, filetype="pdf")
+            pages_to_render = set()
+            for pi, pg in enumerate(_doc, 1):
+                _t = pg.get_text("text") or ""
+                if not _t.strip():
+                    pages_to_render.add(pi)
+                elif len(pg.get_drawings()) >= 4:   # >=4 条矢量路径 = 有图形(极简架构图也有 5)
+                    pages_to_render.add(pi)
+            _doc.close()
+            if pages_to_render:
+                images = _render_pdf_pages(data, pages_to_render)
         else:
             images = []
         if not images:
