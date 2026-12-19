@@ -8,8 +8,22 @@ echo "[cron] $(date '+%F %T') 开始"
 bash /app/scripts/backup.sh /app/backups || echo "[cron] 备份失败"
 
 RAG_API="${RAG_API:-http://app:8000}"
-TOKEN=$(curl -fsS -X POST "$RAG_API/auth/dev/login" \
-  -H 'Content-Type: application/json' -d '{}' | python -c 'import sys,json;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null || true)
+# 令牌获取（P0 修复：原实现只走 dev 假登录，生产 dingtalk 模式下 403，归档静默失败）
+# 优先服务身份：SERVICE_SHARED_SECRET 换短时效服务令牌（ops 自动化的正规通道）
+TOKEN=""
+if [ -n "${SERVICE_SHARED_SECRET:-}" ]; then
+  TOKEN=$(curl -fsS -X POST "$RAG_API/auth/service/login" \
+    -H 'Content-Type: application/json' \
+    -H "X-Service-Secret: $SERVICE_SHARED_SECRET" \
+    -d '{"actor":"ops-cron"}' \
+    | python -c 'import sys,json;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null || true)
+fi
+if [ -z "$TOKEN" ]; then
+  echo "[cron] 服务身份不可用（未配置 SERVICE_SHARED_SECRET 或登录失败），降级 dev 登录（仅本地/降级模式有效）"
+  TOKEN=$(curl -fsS -X POST "$RAG_API/auth/dev/login" \
+    -H 'Content-Type: application/json' -d '{}' \
+    | python -c 'import sys,json;print(json.load(sys.stdin).get("access_token",""))' 2>/dev/null || true)
+fi
 if [ -n "$TOKEN" ]; then
   curl -fsS -X POST "$RAG_API/admin/archive-traces" \
     -H "Authorization: Bearer $TOKEN" || echo "[cron] trace 归档失败"

@@ -18,7 +18,7 @@ sys.path.insert(0, __file__.rsplit("\\", 2)[0] if "\\" in __file__ else __file__
 
 from app.config import get_settings        # noqa: E402
 from app.embedding import get_embedder     # noqa: E402
-from app.store import MySQLMilvusStore     # noqa: E402
+from app.store import MySQLMilvusStore, _dept_to_pipe  # noqa: E402
 
 
 def build(store: MySQLMilvusStore, new_collection: str) -> int:
@@ -52,7 +52,11 @@ def build(store: MySQLMilvusStore, new_collection: str) -> int:
         group = rows[i:i + batch]
         vectors = emb.embed([r[4] for r in group])
         entities = [{"chunk_id": r[0], "doc_id": r[1], "version": r[2],
-                     "dept": r[3] or "[]", "text": r[4], "page": r[5] or 0,
+                     # dept 必须转管道格式 |d1|d2|:检索过滤是 dept like "%|d|%"
+                     # (store.py _access_clause)。直写 MySQL 的 JSON 串会导致
+                     # 重建后部门过滤永不命中——部门隔离整体失效(P0 修复)。
+                     "dept": _dept_to_pipe(r[3]),
+                     "text": r[4], "page": r[5] or 0,
                      "section": r[6] or "", "dense": vectors[j]}
                     for j, r in enumerate(group)]
         client.upsert(collection_name=new_collection, data=entities)

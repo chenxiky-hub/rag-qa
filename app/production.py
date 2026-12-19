@@ -127,6 +127,13 @@ _search_limiter: SlidingWindowLimiter | None = None
 _breaker: CircuitBreaker | None = None
 
 
+def reset_limiters() -> None:
+    """运行时配置直改后重建限流器(下次 get_*_limiter 按新 QPS 实例化)。"""
+    global _limiter, _search_limiter
+    _limiter = None
+    _search_limiter = None
+
+
 def get_limiter() -> SlidingWindowLimiter:
     global _limiter
     if _limiter is None:

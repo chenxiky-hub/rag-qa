@@ -1,5 +1,80 @@
 import React, { useState } from 'react'
 import { chat, getTrace, sendFeedback, search } from '../api.js'
+import { toast } from '../ui.jsx'
+
+// ---------- 五层归因:阶段名 → 中文标题 + 摘要渲染 ----------
+const STAGE_NO = { embed: '嵌入', recall_dense: 'L1', recall_sparse: 'L1', fuse_rrf: 'L1',
+  rerank: 'L2', truncate: 'L3', generate: 'L5' }
+
+const FIELD_LABEL = {
+  dim: '向量维度', model: '模型', top_k: '候选数', fused: '融合后', dense: '语义路',
+  chunk_ids: '命中切片', scores: '得分', chunk_id: '切片', score: '得分', doc_id: '文档',
+  reason: '原因', skipped: '跳过', citations: '引用', degraded: '降级', backend: '后端',
+  token_budget: '上下文预算', answer_chars: '答案字数', prompt_tokens: '输入 tokens',
+  completion_tokens: '输出 tokens', sampled: '采样密度', terms: '检索词', candidates: '候选',
+}
+
+function brief(key, v) {
+  if (key === 'chunk_ids') return `${v.length} 个切片`
+  if (key === 'scores') return ''
+  if (key === 'citations') return Array.isArray(v) ? `${v.length} 条` : ''
+  if (key === 'model') return String(v)
+  if (typeof v === 'boolean') return v ? '是' : '否'
+  return String(v)
+}
+
+function FunnelStage({ meta, ev }) {
+  const [open, setOpen] = useState(false)
+  const entries = Object.entries(ev || {}).filter(([k]) => k !== 'note')
+  const pairs = entries.filter(([k, v]) => v != null && !(Array.isArray(v) && v.length === 0))
+  return (
+    <div className="fstage">
+      <button className="fstage-head" onClick={() => setOpen(o => !o)}>
+        <span className="fstage-no">{STAGE_NO[meta.key] || ''}</span>
+        <span className="fstage-name">{meta.label}</span>
+        <span className="fstage-brief">{meta.brief(ev)}</span>
+        <span className="fstage-arrow">{open ? '▾' : '▸'}</span>
+      </button>
+      {open && <div className="fstage-body">
+        {meta.render ? meta.render(ev) : pairs.map(([k, v]) => (
+          <div key={k} className="frow">
+            <span className="frow-k">{FIELD_LABEL[k] || k}</span>
+            <span className="frow-v">{brief(k, v) || '—'}</span>
+          </div>
+        ))}
+        {ev?.note && <div className="fnote">{ev.note}</div>}
+      </div>}
+    </div>
+  )
+}
+
+const LAYER_META = [
+  { key: 'embed', label: '问题向量化', brief: e => `${e.model} · ${e.dim} 维` },
+  { key: 'recall_dense', label: 'L1 语义召回', brief: e => `${(e.chunk_ids || []).length} 个候选`,
+    render: e => <ChunkList ids={e.chunk_ids} scores={e.scores} /> },
+  { key: 'recall_sparse', label: 'L1 关键词召回(BM25)', brief: e => `${(e.chunk_ids || []).length} 个候选`,
+    render: e => <ChunkList ids={e.chunk_ids} scores={e.scores} /> },
+  { key: 'fuse_rrf', label: 'L1 双路融合(RRF)', brief: e => `语义 ${e.dense || 0} + 关键词 ${e.sparse || 0} → ${e.fused || 0}` },
+  { key: 'rerank', label: 'L2 重排', brief: e => e.skipped ? '未接入(排队升级项)' : '完成' },
+  { key: 'truncate', label: 'L3 上下文截断', brief: e => `${(e.chunk_ids || []).length} 片入选 · 预算 ${e.token_budget} tok` },
+  { key: 'generate', label: 'L5 生成', brief: e => `${e.model}${e.degraded ? ' · 已降级' : ''} · ${e.citations?.length || 0} 条引用`,
+    render: e => <div className="frow"><span className="frow-k">引用切片</span>
+      <span className="frow-v">{(e.citations || []).join('、') || '—'}</span></div> },
+]
+
+function ChunkList({ ids, scores }) {
+  if (!ids?.length) return <div className="fnote">无候选——切片粒度/查询词/权限可能导致未命中</div>
+  const n = Math.min(3, ids.length)
+  return <div>
+    {ids.slice(0, n).map((id, i) => <div key={id + i} className="frow">
+      <span className="frow-k">#{i + 1}</span>
+      <span className="frow-v"><code>{String(id).slice(0, 12)}</code>
+        {scores?.[i] != null && ` · 分数 ${Number(scores[i]).toFixed(4)}`}</span>
+    </div>)}
+    {ids.length > n && <div className="fnote">其余 {ids.length - n} 个候选略</div>}
+  </div>
+}
+
 
 export default function Chat() {
   const [messages, setMessages] = useState([])
@@ -20,6 +95,7 @@ export default function Chat() {
       setMessages(m => [...m, { role: 'assistant', text: d.answer, data: d }])
       setCites(d.citations || [])
       setTrace(d)
+      setSearchHits([])   // 新一轮提问：清空上一轮的检索结果，点检索标签时按新问题重查
       setPanel('cites')
     } catch (e) {
       setMessages(m => [...m, { role: 'assistant', text: `错误：${e.message}`, error: true }])
@@ -28,8 +104,8 @@ export default function Chat() {
 
   async function vote(label) {
     if (!trace) return
-    try { await sendFeedback(trace.trace_id, label); alert('已记录，将进入 bad case 池') }
-    catch (e) { alert('反馈失败：' + e.message) }
+    try { await sendFeedback(trace.trace_id, label); toast(label === 'good' ? '已记录反馈，感谢！' : '已记录，将进入 bad case 池用于改进', 'success') }
+    catch (e) { toast('反馈失败：' + e.message, 'error') }
   }
 
   async function replay() {
@@ -37,7 +113,7 @@ export default function Chat() {
     try {
       const r = await getTrace(trace.trace_id)
       setPanel('trace'); setTrace({ ...trace, replay: r })
-    } catch (e) { alert('回放失败：' + e.message) }
+    } catch (e) { toast('回放失败：' + e.message, 'error') }
   }
 
   async function trySearch() {
@@ -63,6 +139,12 @@ export default function Chat() {
     }
   }
 
+  function openSearch() {
+    // 点「检索」标签：从未检索过时自动用当前问题检索一次。
+    // 无命中/失败场景会填占位条目，所以空数组 = 还没检索过。
+    setPanel('search')
+    if (searchHits.length === 0) trySearch()
+  }
   return (
     <div className="page chat-page">
       <div className="chat-col">
@@ -93,7 +175,7 @@ export default function Chat() {
             onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }}
             placeholder="输入问题，Enter 发送（Shift+Enter 换行）" rows={2} />
           <div className="composer-btns">
-            <button className="ghost" onClick={trySearch}>仅检索（给中台）</button>
+            <button className="ghost" onClick={trySearch}>仅检索（不生成答案）</button>
             <button onClick={send} disabled={busy || !query.trim()}>{busy ? '…' : '发送'}</button>
           </div>
         </div>
@@ -103,7 +185,7 @@ export default function Chat() {
         <div className="tabs">
           <button className={panel === 'cites' ? 'on' : ''} onClick={() => setPanel('cites')}>引用 {cites.length}</button>
           <button className={panel === 'trace' ? 'on' : ''} onClick={() => setPanel('trace')}>归因</button>
-          <button className={panel === 'search' ? 'on' : ''} onClick={() => setPanel('search')}>检索 {searchHits.length}</button>
+          <button className={panel === 'search' ? 'on' : ''} onClick={openSearch}>检索 {searchHits.length}</button>
         </div>
         {panel === 'cites' && <div className="panel-body">
           {cites.length === 0 ? <p className="hint">回答后显示命中的原文快照、页码与引用标记。</p> :
@@ -121,14 +203,19 @@ export default function Chat() {
             </div>
             <div className="kv"><b>成本</b><div>{trace.cost.total_tokens} tokens · ¥{trace.cost.estimated_cost_cny} · {trace.cost.model}</div></div>
             {trace.replay && <div className="kv"><b>五层归因证据</b>
-              {Object.entries(trace.replay.stages || {}).map(([k, v]) =>
-                <div key={k} className="stage">{k}<pre>{JSON.stringify(v, null, 1)}</pre></div>)}
+              <div className="funnel">
+                {LAYER_META.map(meta => {
+                  const ev = trace.replay.stages?.[meta.key]
+                  if (!ev) return null
+                  return <FunnelStage key={meta.key} meta={meta} ev={ev} />
+                })}
+              </div>
             </div>}
             {!trace.replay && <button className="ghost wide" onClick={replay}>加载完整 trace 证据</button>}
           </>}
         </div>}
         {panel === 'search' && <div className="panel-body">
-          <p className="hint">「仅检索」返回候选 chunk + 引用，不生成答案（供中台 Agent 消费）。</p>
+          <p className="hint">检索预览：对当前问题独立跑一次原始检索（命中切片 + 相关度得分，不经过 LLM）。回答实际使用的原文在「引用」页——两处参数不同，结果可能有差异。可用于检查召回质量与权限可见性。</p>
           {searchHits.map(h => <div className="cite" key={h.chunk_id}>
             <div className="cite-mark">{h.source_doc} p{h.page} · score {h.score}</div>
             <div className="cite-text">{h.text}</div>

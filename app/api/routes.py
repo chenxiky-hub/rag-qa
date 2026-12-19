@@ -10,12 +10,14 @@
 - /docs            文档列表
 """
 from __future__ import annotations
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from app.auth import decode_jwt, dev_user, get_user_by_code, get_user_departments, sign_jwt
+from app.auth import (decode_jwt, dev_user, get_user_by_code,
+                      get_user_departments, sign_jwt, sign_service_jwt)
 from app.config import get_settings
 from app.embedding import get_embedder
 from app.generate import generate_answer
@@ -28,6 +30,7 @@ from app.schemas import (
     DocInfo, SearchRequest, SearchResponse, TokenResponse, TraceRecord, UserContext,
 )
 from app.store import get_store
+from pathlib import Path
 
 router = APIRouter()
 
@@ -157,6 +160,47 @@ def dingtalk_login(req: DingTalkLoginRequest):
         raise HTTPException(401, f"钉钉登录失败: {e}")
 
 
+# ---------------- 中台服务身份（方案 3.12 on-behalf-of） ----------------
+class ServiceLoginRequest(BaseModel):
+    """中台换服务令牌入参。终端用户权限由中台核实后声明，Agent 不得自填。"""
+    actor: str = "ai-platform"                # 调用方标识（进审计日志）
+    act_as_dept: list[str] = Field(default_factory=list)
+    act_as_acl: list[str] = Field(default_factory=list)
+    expires_minutes: int = Field(default=5, ge=1, le=30)
+
+
+def _request_service_secret(request: Request | None) -> str:
+    """从请求头取服务密钥：X-Service-Secret 或 Authorization: ServiceKey <secret>。"""
+    if request is None:
+        return ""
+    direct = request.headers.get("X-Service-Secret", "")
+    if direct:
+        return direct
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("ServiceKey "):
+        return auth[len("ServiceKey "):].strip()
+    return ""
+
+
+@router.post("/auth/service/login", response_model=TokenResponse)
+def service_login(req: ServiceLoginRequest, request: Request = None):
+    """中台用 SERVICE_SHARED_SECRET 换短时效服务令牌，仅限 /search 使用。"""
+    import hmac
+    s = get_settings()
+    if not s.service_shared_secret:
+        raise HTTPException(403, "服务身份未启用（SERVICE_SHARED_SECRET 未配置）")
+    provided = _request_service_secret(request)
+    if not provided or not hmac.compare_digest(provided, s.service_shared_secret):
+        raise HTTPException(401, "服务密钥无效")
+    user = UserContext(
+        user_id=f"service:{req.actor}", dept=[], acl=[], role="service",
+        scope="service", act_as_dept=req.act_as_dept, act_as_acl=req.act_as_acl)
+    log.info("service_login", extra={"actor": req.actor,
+                                     "act_as_dept": req.act_as_dept})
+    return TokenResponse(access_token=sign_service_jwt(
+        req.actor, req.act_as_dept, req.act_as_acl, req.expires_minutes), user=user)
+
+
 # ---------------- 文档 ----------------
 @router.post("/upload")
 async def upload(
@@ -201,6 +245,36 @@ async def upload(
 def docs(request: Request = None, token: str = ""):
     current_user(request, token)
     return get_store().list_docs()
+
+
+@router.delete("/docs/{doc_id}")
+def delete_doc(doc_id: str, request: Request = None, token: str = ""):
+    """删除文档（仅知识管理员）：真相源与派生索引同步清除，删除事件落 outbox 审计。"""
+    user = current_user(request, token)
+    if user.role not in ("admin", "knowledge_admin"):
+        raise HTTPException(403, "仅知识管理员可删除文档")
+    result = get_store().delete_doc(doc_id)
+    if not result:
+        raise HTTPException(404, "文档不存在")
+    log.info("doc_deleted", extra={"doc_id": doc_id, "actor": user.user_id,
+                                   "chunks_removed": result["chunks_removed"]})
+    return JSONResponse(result)
+
+
+@router.patch("/docs/{doc_id}/dept")
+def update_doc_dept(doc_id: str, body: dict, request: Request = None, token: str = ""):
+    """修正文档部门（仅知识管理员）：doc 与全部 chunk 同步更新，Milvus 冗余副本落重建事件。"""
+    user = current_user(request, token)
+    if user.role not in ("admin", "knowledge_admin"):
+        raise HTTPException(403, "仅知识管理员可修改文档部门")
+    dept = body.get("dept")
+    if not isinstance(dept, list) or not dept or not all(isinstance(d, str) and d for d in dept):
+        raise HTTPException(400, "dept 必须是非空字符串数组，如 [\"dept_tech\"]")
+    if not get_store().update_doc_dept(doc_id, dept):
+        raise HTTPException(404, "文档不存在")
+    log.info("doc_dept_updated", extra={"doc_id": doc_id, "actor": user.user_id,
+                                        "dept": dept})
+    return {"doc_id": doc_id, "dept": dept}
 
 
 # ---------------- 问答（核心） ----------------
@@ -273,16 +347,34 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
 # ---------------- 给中台的知识工具 ----------------
 @router.post("/search", response_model=SearchResponse)
 def search(req: SearchRequest, request: Request = None, token: str = ""):
-    """只返回候选 chunk + 引用，不生成答案——中台 Agent 自己组织语言。"""
+    """只返回候选 chunk + 引用,不生成答案——中台 Agent 自己组织语言。
+
+    权限边界(P0 安全修复,方案 3.12):
+    - 员工 JWT:按令牌里的 dept/acl 过滤;请求体声明的 dept/acl 一律不采信
+    - 服务令牌(scope=service):按 act_as_dept/act_as_acl on-behalf-of 过滤,
+      该声明由中台核实终端用户身份后签发,Agent 不得自填
+    - ALLOW_SEARCH_DEPT_PASSTHROUGH=true 时才兼容旧请求体透传(安全降级配置,生产禁用)
+    """
+    s = get_settings()
     user = current_user(request, token)
-    # 权限以中台 on-behalf-of 透传为准（P0 dev 用请求体；P3 封 MCP 时强制 JWT 签发）
-    if req.dept:
-        user = UserContext(user_id=user.user_id, dept=req.dept,
-                           acl=req.acl, role=user.role)
+    if user.is_service:
+        if req.dept or req.acl:
+            raise HTTPException(403, "请求体携带 dept/acl 已废弃:服务令牌以 act_as_* 声明为准")
+        dept, acl = user.act_as_dept, user.act_as_acl
+        if not dept and not acl:
+            raise HTTPException(403, "服务令牌未携带终端用户权限(act_as_*),拒绝检索")
+    elif s.allow_search_dept_passthrough:
+        dept, acl = req.dept or [], req.acl or []
+    else:
+        dept, acl = user.dept, user.acl
+        if req.dept or req.acl:
+            raise HTTPException(403, "请求体携带 dept/acl 已废弃:权限一律以调用方令牌为准")
+    effective = UserContext(user_id=user.user_id, dept=dept, acl=acl,
+                            role=user.role, scope=user.scope)
     store = get_store()
     vec = get_embedder().embed([req.query])[0]
     trace_id = req.trace_id or "search-" + user.user_id
-    hybrid = store.search_hybrid(req.query, vec, req.top_k, user, trace_id)
+    hybrid = store.search_hybrid(req.query, vec, req.top_k, effective, trace_id)
     return SearchResponse(chunks=hybrid["hits"], trace_id=trace_id)
 
 
@@ -323,8 +415,81 @@ def bad_cases(limit: int = 100, request: Request = None, token: str = ""):
 def archive_traces(request: Request = None, token: str = ""):
     """trace 保留期治理：定时调用（如每日 cron），避免表无限膨胀。"""
     user = current_user(request, token)
-    if user.role != "admin":
-        raise HTTPException(403, "仅管理员可执行归档")
+    # 运维通道(P0 修复):cron 用服务令牌(role=service)归档被 403 拦下,
+    # 生产 trace 表无限膨胀。服务身份与人类管理员都允许,其余角色拒绝。
+    if user.role not in ("admin", "service"):
+        raise HTTPException(403, "仅管理员或运维服务身份可执行归档")
     s = get_settings()
     n = get_store().archive_traces(s.trace_retention_days)
     return {"archived": n, "retention_days": s.trace_retention_days}
+
+
+# ---------------- 运行时配置直改(界面运维;白名单键,写 .env 持久化) ----------------
+class ConfigUpdate(BaseModel):
+    """管理员界面可直接修改的运行时配置(白名单)。None=本次不改。"""
+    model_config = {"extra": "forbid"}
+
+    service_shared_secret: Optional[str] = None
+    allow_search_dept_passthrough: Optional[bool] = None
+    trace_retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
+    rate_limit_qps: Optional[int] = Field(default=None, ge=1, le=10000)
+    search_rate_limit_qps: Optional[int] = Field(default=None, ge=1, le=10000)
+
+
+def _upsert_env(updates: dict) -> None:
+    """把更新写入 .env(键不存在则追加,存在则原位改;保留注释与其他行)。"""
+    path = Path(".env")
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    for key, val in updates.items():
+        sv = str(val).strip()
+        if key == "service_shared_secret":
+            if not sv or any(ch.isspace() for ch in sv):
+                raise HTTPException(400, "SERVICE_SHARED_SECRET 必须是非空且不含空白的强随机值")
+        tag = f"{key.upper()}={sv}"
+        found = False
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith(f"{key.upper()}="):
+                lines[i] = tag
+                found = True
+                break
+        if not found:
+            lines.append(tag)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@router.get("/admin/config")
+def get_admin_config(request: Request = None, token: str = ""):
+    """查看可界面配置项的当前状态(密钥只回是否已设置,不回明文)。"""
+    user = current_user(request, token)
+    if user.role not in ("admin", "service"):
+        raise HTTPException(403, "仅管理员可查看运行配置")
+    s = get_settings()
+    return {
+        "service_shared_secret_set": bool(s.service_shared_secret),
+        "allow_search_dept_passthrough": s.allow_search_dept_passthrough,
+        "trace_retention_days": s.trace_retention_days,
+        "rate_limit_qps": s.rate_limit_qps,
+        "search_rate_limit_qps": s.search_rate_limit_qps,
+    }
+
+
+@router.post("/admin/config")
+def set_admin_config(body: ConfigUpdate, request: Request = None, token: str = ""):
+    """界面改配置:写 .env 持久化 + 运行时立即生效(无需重启)。"""
+    import secrets as _secrets
+    user = current_user(request, token)
+    if user.role != "admin":
+        raise HTTPException(403, "仅管理员可修改运行配置")
+    updates = {k: v for k, v in body.model_dump(exclude_none=True).items()}
+    if not updates:
+        raise HTTPException(400, "没有需要更新的配置项")
+    if updates.get("service_shared_secret") == "$GENERATE":
+        updates["service_shared_secret"] = _secrets.token_urlsafe(32)
+    _upsert_env(updates)
+    get_settings.cache_clear()          # 下次 get_settings() 读到新 .env
+    from app.production import reset_limiters
+    reset_limiters()                    # 限流器按新 QPS 重建
+    s = get_settings()
+    log.info("config_updated", extra={"keys": sorted(updates), "by": user.user_id})
+    return {"updated": sorted(updates), "config_issues": s.validate_production(),
+            "status": "ok" if not s.validate_production() else "degraded"}

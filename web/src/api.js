@@ -47,6 +47,14 @@ export const sendFeedback = (traceId, label, comment) => request('/feedback', {
   method: 'POST', body: JSON.stringify({ trace_id: traceId, feedback: label, comment: comment || '' })
 })
 export const archiveTraces = () => request('/admin/archive-traces', { method: 'POST' })
+export const getConfig = () => request('/admin/config')
+export const setConfig = (patch) => request('/admin/config', {
+  method: 'POST', body: JSON.stringify(patch)
+})
+export const deleteDoc = (docId) => request(`/docs/${docId}`, { method: 'DELETE' })
+export const updateDocDept = (docId, dept) => request(`/docs/${docId}/dept`, {
+  method: 'PATCH', body: JSON.stringify({ dept })
+})
 
 export function upload(file, dept) {
   const form = new FormData()

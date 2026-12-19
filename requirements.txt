@@ -6,6 +6,7 @@ pydantic>=2.7,<3.0
 pydantic-settings>=2.3,<3.0
 python-multipart>=0.0.9          # /upload 文件上传
 httpx>=0.27,<1.0                 # 平台网关调用
+openai>=1.40,<2.0                # 平台网关 OpenAI 兼容 SDK（app/generate.py，llm=platform 必需）
 PyJWT>=2.8,<3.0                  # JWT 签发/解析
 
 # 文档解析（P0 仅 PDF）

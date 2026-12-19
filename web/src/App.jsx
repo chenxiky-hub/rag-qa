@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { NavLink, Navigate, Route, Routes } from 'react-router-dom'
 import { ensureLogin, getToken, health } from './api.js'
+import { FeedbackHost } from './ui.jsx'
 import Chat from './pages/Chat.jsx'
 import Knowledge from './pages/Knowledge.jsx'
 import Eval from './pages/Eval.jsx'
@@ -49,6 +50,7 @@ export default function App() {
 
   return (
     <div className="app">
+      <FeedbackHost />
       <aside className="nav">
         <div className="brand"><span className="logo">R</span>
           <div><b>企业知识助手</b><small>Context Supply Layer</small></div></div>

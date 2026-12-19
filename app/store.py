@@ -61,6 +61,18 @@ class BaseStore(ABC):
 
     @abstractmethod
     def list_bad_cases(self, limit: int = 100) -> list[dict]: ...
+    @abstractmethod
+    def delete_doc(self, doc_id: str):
+        """删除文档：元信息与全部版本 chunk 物理清除，派生索引同步清理。
+
+        返回 {doc_id, title, chunks_removed}；文档不存在返回 None。
+        """
+        ...
+
+    @abstractmethod
+    def update_doc_dept(self, doc_id: str, dept: list[str]) -> bool:
+        """管理员修正文档部门：doc 与其全部 chunk 同步更新。"""
+        ...
 
 
 # ============================================================
@@ -303,6 +315,47 @@ class MemoryStore(BaseStore):
                  "status": r["status"], "title": r["title"],
                  "dept": json.loads(r["dept"] or "[]")} for r in rows]
 
+    def delete_doc(self, doc_id: str):
+        with self._lock:
+            c = self._conn
+            row = c.execute("SELECT title FROM doc WHERE doc_id=?", (doc_id,)).fetchone()
+            if not row:
+                return None
+            cids = [r["chunk_id"] for r in
+                    c.execute("SELECT chunk_id FROM chunk WHERE doc_id=?", (doc_id,)).fetchall()]
+            c.execute("DELETE FROM chunk WHERE doc_id=?", (doc_id,))
+            c.execute("DELETE FROM doc_version WHERE doc_id=?", (doc_id,))
+            for cid in cids:
+                c.execute("DELETE FROM vec_cache WHERE chunk_id=?", (cid,))
+            c.execute("DELETE FROM doc WHERE doc_id=?", (doc_id,))
+            # 删除事件落 outbox：与生产实现同构（审计 + 未来跨存储清理）
+            c.execute("INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?)",
+                      (f"{doc_id}:delete", "delete_document",
+                       json.dumps({"doc_id": doc_id}, ensure_ascii=False),
+                       "pending", 0, datetime.now().isoformat()))
+            c.commit()
+            for cid in cids:
+                self._meta.pop(cid, None)
+                self._vecs.pop(cid, None)
+                if self._bm25 is not None:
+                    self._bm25.remove(cid)
+            return {"doc_id": doc_id, "title": row["title"],
+                    "chunks_removed": len(cids)}
+
+    def update_doc_dept(self, doc_id: str, dept: list[str]) -> bool:
+        with self._lock:
+            c = self._conn
+            if not c.execute("SELECT 1 FROM doc WHERE doc_id=?", (doc_id,)).fetchone():
+                return False
+            dept_json = json.dumps(dept, ensure_ascii=False)
+            c.execute("UPDATE doc SET dept=? WHERE doc_id=?", (dept_json, doc_id))
+            c.execute("UPDATE chunk SET dept=? WHERE doc_id=?", (dept_json, doc_id))
+            c.commit()
+            for meta in self._meta.values():
+                if meta["doc_id"] == doc_id:
+                    meta["dept"] = dept_json
+            return True
+
     def set_feedback(self, trace_id, feedback, comment=""):
         with self._lock:
             cur = self._conn.execute(
@@ -362,6 +415,23 @@ class MySQLMilvusStore(BaseStore):
             database=settings.mysql_db, charset="utf8mb4", autocommit=False)
         self.milvus = MilvusClient(uri=settings.milvus_uri)
         self.collection = settings.milvus_alias   # 应用只认 alias
+        # BM25 关键词路(方案 A):内存索引,真相源 MySQL 加载,写删同步维护。
+        # 千 chunk 量级毫秒级;百万级时按方案 6 切换阈值升级 Milvus SPARSE 字段。
+        from app.retrieval import BM25Index
+        self._bm25 = BM25Index()
+        self._bm25_lock = threading.RLock()
+        self._bm25_load_from_mysql()
+
+    def _bm25_load_from_mysql(self):
+        """启动时从真相源加载 active 版本 chunk 进 BM25 索引(与 Milvus 同源可重建)。"""
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute("""SELECT c.chunk_id, c.text FROM chunk c
+                JOIN doc d ON c.doc_id=d.doc_id
+                WHERE d.status='active' AND c.version=d.current_version""")
+            rows = cur.fetchall()
+        with self._bm25_lock:
+            for cid, text in rows:
+                self._bm25.add(cid, text or "")
 
     # ---------------- 线程安全 MySQL 访问 ----------------
     # FastAPI sync 端点跑线程池：多线程共用一条 pymysql 连接会导致
@@ -487,6 +557,11 @@ class MySQLMilvusStore(BaseStore):
         } for i, r in enumerate(rows)]
         if entities:
             self.milvus.upsert(collection_name=self.collection, data=entities)
+        # BM25 同步维护(方案 A):chunk_id 幂等——先 remove 再 add
+        with self._bm25_lock:
+            for r in rows:
+                self._bm25.remove(r[0])
+                self._bm25.add(r[0], r[4] or "")
 
     def get_current_version(self, doc_id):
         with self._mysql_cursor_ctx() as cur:
@@ -543,6 +618,49 @@ class MySQLMilvusStore(BaseStore):
                 section=ent.get("section", ""), source_doc=ent["doc_id"]))
         return hits
 
+    def search_hybrid(self, query: str, query_vec, top_k, user, trace_id,
+                      dense_k: int = 20, sparse_k: int = 20) -> dict:
+        """真双路召回(方案 A):Milvus dense 语义 + 内存 BM25 关键词 → RRF 融合。
+
+        BM25 索引:启动时从真相源 MySQL 加载 active 版本,写删增量维护,
+        与 Milvus 同源可重建;百万级按方案切换阈值升级 Milvus SPARSE。
+        """
+        from app.retrieval import rrf_fuse
+        dense_hits = self.search(query_vec, dense_k, user, trace_id)
+        with self._bm25_lock:
+            bm_cands = self._bm25.search(query, max(sparse_k * 3, 60), allowed_ids=None)
+        sparse_hits = self._bm25_access_filter(bm_cands, user, top_n=sparse_k)
+        fused = rrf_fuse(dense_hits, sparse_hits, top_k)
+        return {"hits": fused, "dense": dense_hits, "sparse": sparse_hits}
+
+    def _bm25_access_filter(self, bm_cands, user, top_n: int):
+        """BM25 候选按权限/版本过滤(与 Milvus expr 同语义),批量查原文,取 top_n。"""
+        if not bm_cands:
+            return []
+        ids = [cid for cid, _ in bm_cands]
+        fmt = ",".join(["%s"] * len(ids))
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(f"""SELECT c.chunk_id, c.dept, c.doc_id, c.text, c.page, c.section
+                FROM chunk c JOIN doc d ON c.doc_id=d.doc_id
+                WHERE c.chunk_id IN ({fmt})
+                  AND d.status='active' AND c.version=d.current_version""", ids)
+            rows = cur.fetchall()
+        from app.schemas import ChunkHit
+        acl = set(user.acl)
+        depts = set(user.dept)
+        out = []
+        for cid, dept_json, doc_id, text, page, section in rows:
+            cdepts = set(json.loads(dept_json or "[]"))
+            doc_acl_hit = any(a in (f"doc:{doc_id}", doc_id, cid) for a in acl)
+            if (depts & cdepts) or doc_acl_hit:
+                score = next(s for c, s in bm_cands if c == cid)
+                out.append((score, cid, doc_id, text, page, section))
+        out.sort(key=lambda x: -x[0])
+        return [ChunkHit(chunk_id=cid, doc_id=doc_id, text=text,
+                         score=round(float(s), 4), page=page or 0,
+                         section=section or "", source_doc=doc_id)
+                for s, cid, doc_id, text, page, section in out[:top_n]]
+
     def save_trace(self, trace):
         with self._mysql_cursor_ctx() as cur:
             cur.execute("""INSERT INTO qa_trace
@@ -584,6 +702,47 @@ class MySQLMilvusStore(BaseStore):
             rows = cur.fetchall()
         return [{"doc_id": r[0], "current_version": r[1], "status": r[2],
                  "title": r[3], "dept": json.loads(r[4] or "[]")} for r in rows]
+
+    def delete_doc(self, doc_id: str):
+        """MySQL 真相源事务删除 + Milvus 派生向量按 doc_id 过滤删除。"""
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute("SELECT title FROM doc WHERE doc_id=%s", (doc_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            cur.execute("SELECT COUNT(*) FROM chunk WHERE doc_id=%s", (doc_id,))
+            n = cur.fetchone()[0]
+            cur.execute("DELETE FROM chunk WHERE doc_id=%s", (doc_id,))
+            cur.execute("DELETE FROM doc_version WHERE doc_id=%s", (doc_id,))
+            cur.execute("DELETE FROM doc WHERE doc_id=%s", (doc_id,))
+            self.enqueue(f"{doc_id}:delete", "delete_document", {"doc_id": doc_id})
+            cur.execute("SELECT chunk_id FROM chunk WHERE doc_id=%s", (doc_id,))
+            del_cids = [r[0] for r in cur.fetchall()]
+        with self._bm25_lock:
+            for cid in del_cids:
+                self._bm25.remove(cid)
+        # 派生索引清理失败不阻断（MySQL 已删，重建时自然消失）；如实记录
+        try:
+            self.milvus.delete(collection_name=self.collection,
+                               filter=f"doc_id == '{doc_id}'")
+        except Exception:
+            import logging
+            logging.getLogger("rag").warning(
+                "milvus_delete_failed", extra={"doc_id": doc_id})
+        return {"doc_id": doc_id, "title": row[0], "chunks_removed": n}
+
+    def update_doc_dept(self, doc_id: str, dept: list[str]) -> bool:
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute("SELECT 1 FROM doc WHERE doc_id=%s", (doc_id,))
+            if not cur.fetchone():
+                return False
+            dept_json = json.dumps(dept, ensure_ascii=False)
+            cur.execute("UPDATE doc SET dept=%s WHERE doc_id=%s", (dept_json, doc_id))
+            cur.execute("UPDATE chunk SET dept=%s WHERE doc_id=%s", (dept_json, doc_id))
+            # Milvus 里 dept 冗余副本已过期——落重建事件，对账/重建时以 MySQL 覆盖
+            self.enqueue(f"{doc_id}:dept_repair", "index_document",
+                         {"doc_id": doc_id, "reason": "dept_changed"})
+        return True
 
     def set_feedback(self, trace_id, feedback, comment=""):
         with self._mysql_cursor_ctx() as cur:

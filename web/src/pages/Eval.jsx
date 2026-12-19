@@ -15,6 +15,7 @@ export default function Eval() {
   const [selected, setSelected] = useState(null)
   const [query, setQuery] = useState('')
   const [run, setRun] = useState(null)
+  const [replaying, setReplaying] = useState(false)
 
   async function load() {
     try {
@@ -30,8 +31,19 @@ export default function Eval() {
   }
 
   async function replayQuery() {
-    if (!query.trim()) return
-    try { setRun(await chat(query.trim())) } catch (e) { setRun({ error: e.message }) }
+    if (!query.trim() || replaying) return
+    setReplaying(true); setRun(null)
+    try {
+      const r = await chat(query.trim())
+      let trace = null
+      try { trace = await getTrace(r.trace_id) } catch (e) { /* trace 拉取失败不阻塞摘要展示 */ }
+      setRun({ ...r, trace })
+      load()   // 刷新 P50/P99 聚合(刚跑的这题已计入)
+    } catch (e) {
+      setRun({ error: e.message })
+    } finally {
+      setReplaying(false)
+    }
   }
 
   return (
@@ -63,11 +75,48 @@ export default function Eval() {
           </table>
           <div className="row" style={{ marginTop: 12 }}>
             <input className="inp" value={query} onChange={e => setQuery(e.target.value)}
-              placeholder="跑一题看归因" />
-            <button onClick={replayQuery}>执行</button>
+              placeholder="跑一题看归因" onKeyDown={e => e.key === 'Enter' && replayQuery()} />
+            <button onClick={replayQuery} disabled={replaying}>{replaying ? '执行中…' : '执行'}</button>
           </div>
-          {run && <pre className="json">{JSON.stringify(run.error ? { error: run.error } :
-            { trace_id: run.trace_id, latency_ms: run.latency_ms, cost: run.cost }, null, 1)}</pre>}
+          {run?.error && <pre className="json">{JSON.stringify({ error: run.error }, null, 1)}</pre>}
+          {run && !run.error && <>
+            <div className="kpis" style={{ marginTop: 12 }}>
+              <div className="kpi"><b>{(run.latency_ms?.total / 1000).toFixed(2)}s</b><span>端到端</span></div>
+              <div className="kpi"><b>{run.cost?.total_tokens}</b><span>tokens</span></div>
+              <div className="kpi"><b>¥{run.cost?.estimated_cost_cny}</b><span>本次成本</span></div>
+              <div className="kpi"><b>{run.citations?.length ?? 0}</b><span>引用 chunk</span></div>
+            </div>
+            <p style={{ margin: '10px 0 4px' }}><b>回答：</b>{run.answer}</p>
+            {run.citations?.length > 0 && <p className="hint">引用:{run.citations.map(c =>
+              `[${c.marker}] ${c.source_doc || c.doc_id?.slice(0, 8)} p${c.page}`).join('　')}</p>}
+            {run.trace && <>
+              <table className="tbl" style={{ marginTop: 10 }}>
+                <thead><tr><th>阶段</th><th>耗时</th><th>证据摘要</th></tr></thead>
+                <tbody>{['embed', 'recall_dense', 'recall_sparse', 'fuse_rrf', 'rerank',
+                  'truncate', 'generate'].map(k => {
+                  const st = run.trace.stages?.[k]
+                  if (!st) return null
+                  const ev = {
+                    embed: () => `${st.dim} 维 · ${st.model}`,
+                    recall_dense: () => `dense Top${st.top_k}: ${(st.dense_only || []).slice(0, 3).join(', ')}${(st.dense_only || []).length > 3 ? ' …' : ''}`,
+                    recall_sparse: () => `BM25 命中 ${(st.chunk_ids || []).length} 条`,
+                    fuse_rrf: () => `融合后 ${st.fused} 条(dense ${st.dense}/sparse ${st.sparse})`,
+                    rerank: () => st.skipped ? `跳过:${st.reason}` : `重排 ${(st.chunk_ids || []).length} 条`,
+                    truncate: () => `送入 ${st.chunk_ids?.length} 条 · budget ${st.token_budget}`,
+                    generate: () => `${st.model}${st.degraded ? ' · 已降级' : ''} · 引用 ${(st.citations || []).length} 条`,
+                  }[k]
+                  return <tr key={k}>
+                    <td>{k}</td><td>{(run.latency_ms?.[k] ?? 0).toFixed(1)}ms</td>
+                    <td>{ev ? ev() : JSON.stringify(st).slice(0, 80)}</td>
+                  </tr>
+                })}</tbody>
+              </table>
+              <details style={{ marginTop: 8 }}>
+                <summary className="hint" style={{ cursor: 'pointer' }}>完整 trace 原始数据({run.trace_id})</summary>
+                <pre className="json">{JSON.stringify(run.trace.stages, null, 1)}</pre>
+              </details>
+            </>}
+          </>}
         </section>
       </div>
 

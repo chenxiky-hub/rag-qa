@@ -1,12 +1,59 @@
-import React, { useState } from 'react'
-import { archiveTraces, getMetrics } from '../api.js'
+import React, { useEffect, useState } from 'react'
+import { archiveTraces, getMetrics, getConfig, setConfig } from '../api.js'
+import { toast } from '../ui.jsx'
 
 export default function Admin({ mode }) {
   const [msg, setMsg] = useState('')
   const [metrics, setMetrics] = useState(null)
+  const [cfg, setCfg] = useState(null)
+  const [secretInput, setSecretInput] = useState('')
+  const [retentionInput, setRetentionInput] = useState('')
+  const [passthrough, setPassthrough] = useState(false)
+  const [savingCfg, setSavingCfg] = useState(false)
+
+  async function loadConfig() {
+    try {
+      const c = await getConfig()
+      setCfg(c); setPassthrough(!!c.allow_search_dept_passthrough)
+      setRetentionInput(c.trace_retention_days != null ? String(c.trace_retention_days) : '')
+    } catch (e) { /* 非 admin 角色会 403,静默 */ }
+  }
+  useEffect(() => { loadConfig() }, [])
+
+  async function saveConfig(patch, okMsg) {
+    setSavingCfg(true)
+    try {
+      const r = await setConfig(patch)
+      toast(okMsg, 'ok')
+      setSecretInput('')
+      await loadConfig()
+      if (r.config_issues?.length) setMsg(`已保存。剩余告警 ${r.config_issues.length} 项：${r.config_issues[0]}`)
+      else setMsg('已保存,配置校验全绿(左侧状态将在 30 秒内自动转绿)')
+    } catch (e) { toast('保存失败:' + e.message, 'bad'); setMsg('保存失败:' + e.message) }
+    finally { setSavingCfg(false) }
+  }
+
+  function genSecret() {
+    const arr = new Uint8Array(32)
+    crypto.getRandomValues(arr)
+    const s = btoa(String.fromCharCode(...arr)).replace(/[+/=]/g, '').slice(0, 40)
+    setSecretInput(s)
+    toast('已生成随机密钥,点「保存」生效', 'ok')
+  }
+
+  async function saveAll() {
+    const patch = { allow_search_dept_passthrough: passthrough }
+    if (secretInput.trim()) patch.service_shared_secret = secretInput.trim()
+    const rr = parseInt(retentionInput, 10)
+    if (Number.isFinite(rr) && rr > 0 && rr !== cfg?.trace_retention_days) patch.trace_retention_days = rr
+    if (!secretInput.trim() && cfg && !cfg.service_shared_secret_set) {
+      toast('密钥为空:请生成或输入一个强随机值', 'bad'); return
+    }
+    saveConfig(patch, '配置已保存并即时生效')
+  }
 
   async function archive() {
-    try { const r = await archiveTraces(); setMsg(`已归档 ${r.archived} 条，保留期 ${r.retention_days} 天`) }
+    try { const r = await archiveTraces(); setMsg(`已清理 ${r.archived} 条超期 trace（当前保留期 ${r.retention_days} 天，更早的才会被清）。0 条 = 没有超期数据，属正常`) }
     catch (e) { setMsg('归档失败：' + e.message) }
   }
   async function refresh() {
@@ -43,6 +90,36 @@ export default function Admin({ mode }) {
         </section>
       </div>
 
+      <section className="card">
+        <h3>运行时配置 <span className="hint">界面直改 · 即时生效 · 写回 .env(重启不丢)</span></h3>
+        <div className="row" style={{ alignItems: 'center', gap: 10 }}>
+          <span style={{ minWidth: 120 }}><b>服务共享密钥</b></span>
+          {cfg?.service_shared_secret_set
+            ? <span className="ok">✓ 已设置(明文不回显)</span>
+            : <span className="warn">未设置 —— /search 中台服务通道不可用(对应左侧告警)</span>}
+        </div>
+        <div className="row" style={{ gap: 8, marginTop: 6 }}>
+          <input className="inp" type="password" placeholder="输入新密钥(强随机值,不含空白)"
+            value={secretInput} onChange={e => setSecretInput(e.target.value)} style={{ flex: 1 }} />
+          <button className="ghost" onClick={genSecret}>生成随机密钥</button>
+        </div>
+        <div className="row" style={{ gap: 12, marginTop: 8, alignItems: 'center' }}>
+          <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={passthrough}
+              onChange={e => setPassthrough(e.target.checked)} />
+            允许 /search 请求体透传部门(旧契约兼容,生产勿开)
+          </label>
+          <span>trace 保留期(天)</span>
+          <input className="inp" style={{ width: 90 }} value={retentionInput}
+            onChange={e => setRetentionInput(e.target.value)} />
+        </div>
+        <div className="row" style={{ marginTop: 10 }}>
+          <button onClick={saveAll} disabled={savingCfg || !cfg}>
+            {savingCfg ? '保存中…' : '保存并即时生效'}</button>
+          <span className="hint">无需重启后端;左侧运行模式状态 30 秒内自动刷新转绿</span>
+        </div>
+      </section>
+
       <div className="grid2">
         <section className="card">
           <h3>限流与熔断</h3>
@@ -52,6 +129,9 @@ export default function Admin({ mode }) {
         </section>
         <section className="card">
           <h3>数据治理</h3>
+          <p className="hint">清理超过保留期（TRACE_RETENTION_DAYS，默认 90 天）的 qa_trace 记录，
+            防止 MySQL JSON 字段无限膨胀。注意：当前实现是直接删除（非搬到归档表），
+            保留期内的 trace 不受影响——没有超期数据时执行结果为 0 条属正常。</p>
           <div className="row">
             <button onClick={archive}>执行 trace 归档</button>
             <button className="ghost" onClick={refresh}>刷新指标</button>

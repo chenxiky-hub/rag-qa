@@ -28,15 +28,15 @@ class Tracer:
         self._last = self._t0
 
     def mark(self, stage: str, **evidence):
-        """记录阶段证据与耗时（ms）。"""
+        """记录阶段证据与耗时（ms，保留 3 位小数——降级模式检索 <1ms，int 截断会显示 0）。"""
         now = time.perf_counter()
-        self.latency[stage] = int((now - self._last) * 1000)
+        self.latency[stage] = round((now - self._last) * 1000, 3)
         self._last = now
         self.stages[stage] = evidence
 
     def finish(self, store) -> None:
         from app.schemas import TraceRecord
-        self.latency["total"] = int((time.perf_counter() - self._t0) * 1000)
+        self.latency["total"] = round((time.perf_counter() - self._t0) * 1000, 3)
         rec = TraceRecord(
             trace_id=self.trace_id, user_id=self.user.user_id, dept=self.user.dept,
             query=self.query, ts=self.ts, stages=self.stages, answer=self.answer,

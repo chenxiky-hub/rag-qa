@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     dev_dept: str = "dept_tech"
     dev_role: str = "admin"
 
+    # ---- 中台服务身份（方案 3.12 on-behalf-of）----
+    # 与企业 AI 中台共享的密钥（HS256 对称签名：中台用同一密钥签 service JWT）。
+    # 为空则 /search 只接受员工 JWT；生产接入中台时必须设置。
+    service_shared_secret: str = ""
+    # 兼容开关：true 时 /search 允许请求体声明 dept/acl（旧契约）。
+    # 默认 False——请求体传 dept 属于越权声明（P0 安全修复）。生产必须保持 False。
+    allow_search_dept_passthrough: bool = False
+
     # ---- 生产化：限流 / 降级 / CORS / 上传 / trace 保留 ----
     rate_limit_qps: int = 20
     search_rate_limit_qps: int = 30
@@ -99,6 +107,12 @@ class Settings(BaseSettings):
             issues.append("AUTH_MODE=dingtalk 但钉钉凭证不完整")
         if "*" in self.cors_origin_list:
             issues.append("CORS_ORIGINS 含通配符 '*'，生产必须收敛到企业域名白名单")
+        if self.allow_search_dept_passthrough:
+            issues.append("ALLOW_SEARCH_DEPT_PASSTHROUGH=true 属安全降级配置，"
+                          "/search 允许调用方自填部门，生产环境必须关闭")
+        if not self.service_shared_secret:
+            issues.append("SERVICE_SHARED_SECRET 未设置：/search 的中台服务身份"
+                          "（on-behalf-of）不可用，只有员工 JWT 可调用")
         return issues
 
 

@@ -7,11 +7,24 @@ from pydantic import BaseModel, Field
 
 # ---------- 鉴权 ----------
 class UserContext(BaseModel):
-    """从 JWT 解析出的用户身份，dept 支持多部门（P1 修正后的数组模型）。"""
+    """从 JWT 解析出的用户身份，dept 支持多部门（P1 修正后的数组模型）。
+
+    scope 区分两类令牌（P0 安全修复，方案 3.12 on-behalf-of）：
+    - user：员工身份，dept/acl 是登录时钉钉核实过的，检索按它过滤
+    - service：中台服务身份，仅限 /search；终端用户权限在 act_as_dept/act_as_acl，
+      由企业中台用服务密钥签发，Agent 不得自填
+    """
     user_id: str
     dept: list[str] = Field(default_factory=list)
     acl: list[str] = Field(default_factory=list)
     role: str = "user"
+    scope: str = "user"                              # user | service
+    act_as_dept: list[str] = Field(default_factory=list)   # 仅 service 令牌携带
+    act_as_acl: list[str] = Field(default_factory=list)    # 仅 service 令牌携带
+
+    @property
+    def is_service(self) -> bool:
+        return self.scope == "service"
 
 
 class TokenResponse(BaseModel):
@@ -59,11 +72,17 @@ class ChunkHit(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    """给中台 Agent 调用的知识工具入参（P3 封装 MCP 用）。"""
+    """给中台 Agent 调用的知识工具入参（P3 封装 MCP 用）。
+
+    P0 安全修复：dept/acl 不再从请求体采信——权限一律以调用方令牌为准
+    （员工 JWT 用其登录身份；中台用 service JWT 的 act_as_* on-behalf-of 声明）。
+    请求体里的 dept/acl 仅在 ALLOW_SEARCH_DEPT_PASSTHROUGH=true 时兼容采信，
+    默认拒绝，防止越权声明部门。
+    """
     query: str
     top_k: int = 10
-    dept: list[str] = Field(default_factory=list)   # 中台 on-behalf-of 透传
-    acl: list[str] = Field(default_factory=list)
+    dept: Optional[list[str]] = None                 # 已废弃入参，默认忽略并 403
+    acl: Optional[list[str]] = None                  # 同上
     trace_id: Optional[str] = None
 
 
@@ -103,7 +122,7 @@ class ChatResponse(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     trace_id: str
     cost: CostInfo = Field(default_factory=CostInfo)
-    latency_ms: dict[str, int] = Field(default_factory=dict)
+    latency_ms: dict[str, float] = Field(default_factory=dict)
 
 
 # ---------- trace 回放 ----------
@@ -116,5 +135,5 @@ class TraceRecord(BaseModel):
     stages: dict[str, Any] = Field(default_factory=dict)
     answer: str = ""
     feedback: Optional[str] = None
-    latency_breakdown: dict[str, int] = Field(default_factory=dict)
+    latency_breakdown: dict[str, float] = Field(default_factory=dict)
     cost: dict[str, Any] = Field(default_factory=dict)
