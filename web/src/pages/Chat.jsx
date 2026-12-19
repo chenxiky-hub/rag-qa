@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { chat, getTrace, sendFeedback, search } from '../api.js'
+import { chat, getTrace, sendFeedback, search, getToken } from '../api.js'
 import { toast } from '../ui.jsx'
 
 // ---------- 五层归因:阶段名 → 中文标题 + 摘要渲染 ----------
@@ -192,6 +192,9 @@ export default function Chat() {
             cites.map(c => <div className="cite" key={c.chunk_id}>
               <div className="cite-mark">{c.marker} · {c.source_doc} p{c.page} · {c.section || '—'}</div>
               <div className="cite-text">{c.text}</div>
+              {c.image_id && <a className="hint" style={{ color: 'var(--brand)', cursor: 'pointer' }}
+                href={`/api/images/${c.doc_id}/${c.image_id}.png?token=${getToken()}`}
+                target="_blank" rel="noreferrer">🖼 查看原图</a>}
               <div className="cite-id">{c.chunk_id}</div>
             </div>)}
         </div>}

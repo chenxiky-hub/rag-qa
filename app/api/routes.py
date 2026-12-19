@@ -14,7 +14,7 @@ from typing import Any, Optional
 import time
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from app.auth import (decode_jwt, dev_user, get_user_by_code,
@@ -212,7 +212,7 @@ async def upload(
         # 状态机 failed 态已由 ingest 补偿落库;这里给调用方可查的失败响应
         rid = getattr(request.state, "request_id", "") if request else ""
         log.error("upload_failed", extra={"request_id": rid,
-                                          "filename": file.filename,
+                                          "doc_name": file.filename,
                                           "reason": f"{type(e).__name__}: {e}"})
         return JSONResponse(status_code=500, content={
             "detail": f"入库失败已回滚并标记 failed: {type(e).__name__}",
@@ -224,6 +224,21 @@ async def upload(
 def docs(request: Request = None, token: str = ""):
     current_user(request, token)
     return get_store().list_docs()
+
+
+@router.get("/images/{doc_id}/{name}")
+def get_image(doc_id: str, name: str, request: Request = None, token: str = ""):
+    """原图回看(P2 图片双通道):鉴权 + 路径安全(命名白名单,防目录穿越)。"""
+    current_user(request, token)
+    import re
+    if not re.fullmatch(r"[A-Za-z0-9\-]+", doc_id) or not re.fullmatch(
+            r"[A-Za-z0-9\-]+\.(png|jpeg|jpg|gif|bmp)", name):
+        raise HTTPException(400, "非法图片路径")
+    from pathlib import Path
+    p = Path("data/images") / doc_id / name
+    if not p.exists() or not p.is_file():
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(p)
 
 
 @router.delete("/docs/{doc_id}")
@@ -443,6 +458,11 @@ class ConfigUpdate(BaseModel):
     rerank_top_n: Optional[int] = Field(default=None, ge=1, le=20)
     rerank_device: Optional[str] = Field(default=None, pattern="^(cpu|cuda)$")
     context_token_budget: Optional[int] = Field(default=None, ge=200, le=16000)
+    # --- 图片理解(P2 双通道)---
+    image_backend: Optional[str] = Field(default=None, pattern="^(off|vlm-api)$")
+    image_vlm_model: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    image_min_kb: Optional[int] = Field(default=None, ge=5, le=5000)
+    image_max_per_doc: Optional[int] = Field(default=None, ge=1, le=200)
 
 
 def _upsert_env(updates: dict) -> None:
@@ -482,6 +502,11 @@ def get_admin_config(request: Request = None, token: str = ""):
         "search_rate_limit_qps": s.search_rate_limit_qps,
         "rerank": reranker_status(),
         "context_token_budget": s.context_token_budget,
+        "image": {
+            "backend": s.image_backend, "model": s.image_vlm_model,
+            "min_kb": s.image_min_kb, "max_per_doc": s.image_max_per_doc,
+            "gateway_ready": bool(s.platform_base_url and s.platform_api_key),
+        },
     }
 
 

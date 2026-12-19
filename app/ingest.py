@@ -35,6 +35,7 @@ class Chunk:
     chunk_hash: str
     chunk_id: str
     parent_id: str = ""
+    image_id: str = ""          # 非空=图片描述 chunk,关联 data/images/ 下原图
 
 
 CHUNKER_VER = "fixed_v1"
@@ -163,6 +164,88 @@ _PARSERS = {
 }
 
 
+
+# ---------------- 图片抽取(P2 双通道:描述入库+原图保留) ----------------
+_IMG_TYPES = {".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif",
+              ".bmp": "bmp", ".webp": "png", ".emf": "png", ".wmf": "png"}
+
+
+def _img_suffix(name: str) -> str:
+    import os
+    return os.path.splitext(name or "")[1].lower()
+
+
+def _extract_images_docx(data: bytes) -> list[tuple[bytes, str]]:
+    """docx 内嵌图(过滤小图标由调用方按字节数阈值统一做)。"""
+    import zipfile
+    out = []
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            suffix = _img_suffix(info.filename)
+            if info.filename.startswith("word/media/") and suffix in _IMG_TYPES:
+                out.append((z.read(info), _IMG_TYPES[suffix]))
+    return out
+
+
+def _extract_images_pptx(data: bytes) -> list[tuple[bytes, str]]:
+    import zipfile
+    out = []
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        for info in z.infolist():
+            suffix = _img_suffix(info.filename)
+            if info.filename.startswith("ppt/media/") and suffix in _IMG_TYPES:
+                out.append((z.read(info), _IMG_TYPES[suffix]))
+    return out
+
+
+def _render_pdf_pages(data: bytes, only_pages: set[int]) -> list[tuple[bytes, str]]:
+    """pdf 指定页(空文本页)整页渲染成 png——扫描件/图片页的内容兜底。"""
+    try:
+        import pymupdf as fitz
+    except ImportError:
+        import fitz
+    doc = fitz.open(stream=data, filetype="pdf")
+    out = []
+    for i, page in enumerate(doc, 1):
+        if i not in only_pages:
+            continue
+        pix = page.get_pixmap(dpi=110)   # 110dpi 足够 VLM 读大字,控体积
+        out.append((pix.tobytes("png"), "png"))
+    doc.close()
+    return out
+
+
+def _process_images(doc_id: str, images: list[tuple[bytes, str]]) -> list[dict]:
+    """落盘原图 + VLM 描述。返回 [{image_id, fmt, bytes_len, desc}]。
+    阈值/上限/开关由配置控制;describe_image 内部自带失败降级。"""
+    import os
+    from app.config import get_settings
+    from app.vision import describe_image
+    s = get_settings()
+    if s.image_backend == "off" or not images:
+        return []
+    out_dir = os.path.join("data", "images", doc_id)
+    os.makedirs(out_dir, exist_ok=True)
+    min_bytes = s.image_min_kb * 1024
+    result = []
+    for n, (img, fmt) in enumerate(images, 1):
+        if len(img) < min_bytes:
+            continue                     # 图标/装饰线,跳过
+        if len(result) >= s.image_max_per_doc:
+            break                        # 成本护栏
+        image_id = f"{doc_id}-img{n}"
+        path = os.path.join(out_dir, f"{image_id}.{fmt}")
+        with open(path, "wb") as f:
+            f.write(img)
+        desc = describe_image(img, fmt)
+        result.append({"image_id": image_id, "fmt": fmt,
+                       "bytes_len": len(img), "desc": desc})
+        log = __import__("logging").getLogger("rag")
+        log.info("image_processed", extra={"image_id": image_id,
+                                           "kb": len(img) // 1024})
+    return result
+
+
 def _parse_any(data: bytes, filename: str = "") -> list[PageText]:
     """入库统一入口:先按扩展名分派,无匹配再按内容兜底(UTF-8 文本/二进制 PDF)。"""
     import os
@@ -237,7 +320,42 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
     # 双写：MySQL 事务提交（真相源），Milvus 派生索引随后同步。
     # 任一步失败 -> mark_doc_failed 补偿（版本/文档置 failed + 取消 outbox），
     # 文档不卡 building，5xx 带因返回给调用方。
+    # 图片双通道(P2):内嵌图/空文本页 → VLM 描述 chunk + 原图落盘。
+    # 在 save_document 之前把图片 chunk 并入 chunk_rows,同事务一致入库。
     try:
+        images: list[tuple[bytes, str]] = []
+        text_like = filename.lower().endswith((".txt", ".md", ".text"))
+        if filename.lower().endswith(".docx"):
+            images = _extract_images_docx(data)
+        elif filename.lower().endswith(".pptx"):
+            images = _extract_images_pptx(data)
+        elif filename.lower().endswith(".pdf"):
+            empty_pages = {p.page for p in pages
+                           if p.text.startswith("[第") and "疑似扫描件" in p.text}
+            if empty_pages:
+                images = _render_pdf_pages(data, empty_pages)
+        if images and not text_like:
+            img_infos = _process_images(doc_id, images)
+            for k, info in enumerate(img_infos):
+                desc_text = (f"[图片内容描述|{info['image_id']}] " + info["desc"])
+                seq = len(chunk_rows) + k + 1
+                cid = hashlib.sha256(
+                    f"{doc_id}:{version}:{seq}".encode()).hexdigest()[:32]
+                vec = embedder.embed([desc_text])[0]   # 描述同样语义向量化进 Milvus
+                chunk_rows.append({
+                    "chunk_id": cid, "seq": seq,
+                    "chunk_hash": hashlib.sha256(
+                        normalize(desc_text).encode()).hexdigest(),
+                    "text": desc_text, "page": 0, "section": "图片",
+                    "parent_id": "", "dense": vec,
+                    "image_id": info["image_id"],
+                })
+            if img_infos:
+                import logging as _lg
+                _lg.getLogger("rag").info("image_chunks_added",
+                                          extra={"doc_id": doc_id,
+                                                 "count": len(img_infos)})
+
         store.save_document(
             doc_id=doc_id, title=filename, dept=dept, file_hash=fh, version=version,
             chunker_ver=CHUNKER_VER, embed_model_ver=embedder.version, chunks=chunk_rows)

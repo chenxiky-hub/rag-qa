@@ -122,6 +122,7 @@ def generate_answer(query: str, hits: list[ChunkHit], trace_id: str) -> tuple[st
         Citation(
             marker=f"[{i}]", chunk_id=h.chunk_id, doc_id=h.doc_id,
             source_doc=h.source_doc, page=h.page, section=h.section, text=h.text,
+            image_id=getattr(h, "image_id", "") or "",
         )
         for i, h in enumerate(hits, 1)
     ]

@@ -14,6 +14,7 @@ export default function Admin({ mode }) {
   const [rrCand, setRrCand] = useState('')
   const [rrTopN, setRrTopN] = useState('')
   const [budgetInput, setBudgetInput] = useState('')
+  const [imgBackend, setImgBackend] = useState('vlm-api')
 
   async function loadConfig() {
     try {
@@ -24,6 +25,7 @@ export default function Admin({ mode }) {
         setRrBackend(c.rerank.backend); setRrCand(String(c.rerank.candidates ?? ''))
         setRrTopN(String(c.rerank.top_n ?? ''))
       }
+      if (c.image) setImgBackend(c.image.backend)
       if (c.context_token_budget != null) setBudgetInput(String(c.context_token_budget))
     } catch (e) { /* 非 admin 角色会 403,静默 */ }
   }
@@ -71,6 +73,12 @@ export default function Admin({ mode }) {
     saveConfig(patch, rrBackend === 'local' && cfg?.rerank?.backend !== 'local'
       ? '已开启本地精排(模型后台加载约 30s,无需重启)'
       : '精排配置已保存并即时生效')
+  }
+
+  async function saveImage() {
+    saveConfig({ image_backend: imgBackend },
+      imgBackend === 'vlm-api' ? '图片理解已开启:下次入库生效(仅影响新文档)'
+      : '图片理解已关闭:入库将跳过图片')
   }
 
   async function archive() {
@@ -174,6 +182,28 @@ export default function Admin({ mode }) {
           <button onClick={saveRerank} disabled={savingCfg || !cfg}>
             {savingCfg ? '保存中…' : '保存并即时生效'}</button>
           <span className="hint">切 local 时模型后台预热,下一个问题自动用上;无需重启后端</span>
+        </div>
+        <hr style={{ border: 0, borderTop: '1px solid var(--line)', margin: '14px 0' }} />
+        <div className="row" style={{ gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span style={{ minWidth: 96 }}><b>图片理解</b></span>
+          <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="radio" checked={imgBackend === 'vlm-api'}
+              onChange={() => setImgBackend('vlm-api')} /> vlm-api(架构图入库时生成描述)
+          </label>
+          <label style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+            <input type="radio" checked={imgBackend === 'off'}
+              onChange={() => setImgBackend('off')} /> off(跳过图片)
+          </label>
+          {cfg?.image && (cfg.image.backend === 'vlm-api' && !cfg.image.gateway_ready
+            ? <span className="warn">⚠ 网关未配置,描述将失败(原图仍保存)</span>
+            : <span className="ok">✓ 模型 {cfg.image.model} · 最小 {cfg.image.min_kb}KB · 上限 {cfg.image.max_per_doc} 张/文档</span>)}
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <span className="hint">架构图/流程图在入库时经视觉模型生成结构化描述(可检索),原图保留可在引用中回看。
+            网关不可用时自动降级:原图仍保存,仅描述失败,重新入库可补。</span>
+        </div>
+        <div className="row" style={{ marginTop: 8 }}>
+          <button className="ghost" onClick={saveImage} disabled={savingCfg || !cfg}>保存图片理解设置</button>
         </div>
       </section>
 

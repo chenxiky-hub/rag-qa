@@ -69,6 +69,7 @@ class ChunkHit(BaseModel):
     page: int = 0
     section: str = ""
     source_doc: str = ""
+    image_id: str = ""               # 非空=图片描述 chunk,可回看原图
 
 
 class SearchRequest(BaseModel):
@@ -106,6 +107,7 @@ class Citation(BaseModel):
     page: int
     section: str
     text: str                        # 引用快照：存命中时的原文
+    image_id: str = ""               # 非空=图片描述引用,前端可展开原图
 
 
 class CostInfo(BaseModel):

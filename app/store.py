@@ -102,7 +102,7 @@ class MemoryStore(BaseStore):
         CREATE TABLE IF NOT EXISTS chunk (
             chunk_id TEXT PRIMARY KEY, doc_id TEXT, version INT, seq INT,
             chunk_hash TEXT, text TEXT, page INT, section TEXT, dept TEXT,
-            parent_id TEXT);
+            parent_id TEXT, image_id TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS outbox (
             event_id TEXT PRIMARY KEY, event_type TEXT, payload TEXT,
             status TEXT, retry_count INT, created_at TEXT);
@@ -120,8 +120,14 @@ class MemoryStore(BaseStore):
             chunk_id TEXT PRIMARY KEY, embed_ver TEXT, dim INT, vec BLOB);
         """)
         c.commit()
+        # P2 图片双通道:存量库 chunk 表幂等补 image_id 列(重复执行吞 duplicate column)
+        try:
+            c.execute("ALTER TABLE chunk ADD COLUMN image_id TEXT DEFAULT ''")
+            c.commit()
+        except Exception:
+            pass
         # 启动时把 sqlite 里的 chunk 元信息载入内存索引映射（向量不持久化，简化骨架）
-        for row in c.execute("SELECT chunk_id, doc_id, version, dept, text, page, section FROM chunk"):
+        for row in c.execute("SELECT chunk_id, doc_id, version, dept, text, page, section, image_id FROM chunk"):
             self._meta[row["chunk_id"]] = dict(row)
         # 向量持久化重载：重启不丢索引（memory 后端也必须满足"派生数据可恢复"）
         # embed_ver 不匹配的缓存直接失效——换 embedding 模型后旧向量空间不可混用
@@ -179,10 +185,11 @@ class MemoryStore(BaseStore):
                       (doc_id, version, chunker_ver, embed_model_ver, file_hash, "building"))
             for ch in chunks:
                 cid = ch["chunk_id"]
-                c.execute("INSERT OR REPLACE INTO chunk VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                c.execute("INSERT OR REPLACE INTO chunk VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
                     cid, doc_id, version, ch["seq"], ch["chunk_hash"], ch["text"],
                     ch.get("page", 0), ch.get("section", ""),
-                    json.dumps(dept, ensure_ascii=False), ch.get("parent_id", "")))
+                    json.dumps(dept, ensure_ascii=False), ch.get("parent_id", ""),
+                    ch.get("image_id", "")))
                 self._meta[cid] = {
                     "chunk_id": cid, "doc_id": doc_id, "version": version,
                     "dept": json.dumps(dept, ensure_ascii=False), "text": ch["text"],
@@ -281,6 +288,7 @@ class MemoryStore(BaseStore):
             score=round(score, 4), page=meta.get("page", 0),
             section=meta.get("section", ""),
             source_doc=meta.get("title", meta["doc_id"]),
+            image_id=meta.get("image_id", ""),
         )
 
     def save_trace(self, trace):
@@ -559,6 +567,11 @@ class MySQLMilvusStore(BaseStore):
                 cur.execute("ALTER TABLE qa_trace ADD INDEX idx_qa_trace_fb (feedback)")
             except Exception:
                 pass
+            # P2 图片双通道:存量 chunk 表幂等补 image_id 列(1060 已存在则吞掉)
+            try:
+                cur.execute("ALTER TABLE chunk ADD COLUMN image_id VARCHAR(80) DEFAULT ''")
+            except Exception:
+                pass
             conn.commit()
             cur.close()
         finally:
@@ -649,12 +662,14 @@ class MySQLMilvusStore(BaseStore):
                 (doc_id, version, chunker_ver, embed_model_ver, file_hash, now))
             for ch in chunks:
                 cur.execute("""INSERT INTO chunk
-                    (chunk_id,doc_id,version,seq,chunk_hash,text,page,section,dept,parent_id)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON DUPLICATE KEY UPDATE chunk_hash=VALUES(chunk_hash),text=VALUES(text)""",
+                    (chunk_id,doc_id,version,seq,chunk_hash,text,page,section,dept,parent_id,image_id)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON DUPLICATE KEY UPDATE chunk_hash=VALUES(chunk_hash),text=VALUES(text),
+                    image_id=VALUES(image_id)""",
                     (ch["chunk_id"], doc_id, version, ch["seq"], ch["chunk_hash"],
                      ch["text"], ch.get("page", 0), ch.get("section", ""),
-                     json.dumps(dept, ensure_ascii=False), ch.get("parent_id", "")))
+                     json.dumps(dept, ensure_ascii=False), ch.get("parent_id", ""),
+                     ch.get("image_id", "")))
             # outbox：DB 提交后由 worker 投递到 Milvus，幂等 upsert
             self.enqueue(f"{doc_id}:v{version}:index", "index_document",
                          {"doc_id": doc_id, "version": version})
@@ -733,12 +748,22 @@ class MySQLMilvusStore(BaseStore):
             search_params={"metric_type": "COSINE", "params": {"nprobe": 16}},
         )
         hits = []
+        # image_id 不入 Milvus(collection schema 固定),命中后批量从 MySQL 补
+        cid_map = {}
+        if res[0]:
+            with self._mysql_cursor_ctx() as cur:
+                fmt = ",".join(["%s"] * len(res[0]))
+                cur.execute(f"SELECT chunk_id,image_id FROM chunk "
+                            f"WHERE chunk_id IN ({fmt})",
+                            [row["entity"]["chunk_id"] for row in res[0]])
+                cid_map = {r[0]: r[1] or "" for r in cur.fetchall()}
         for row in res[0]:
             ent = row["entity"]
             hits.append(ChunkHit(
                 chunk_id=ent["chunk_id"], doc_id=ent["doc_id"], text=ent["text"],
                 score=round(float(row["distance"]), 4), page=ent.get("page", 0),
-                section=ent.get("section", ""), source_doc=ent["doc_id"]))
+                section=ent.get("section", ""), source_doc=ent["doc_id"],
+                 image_id=cid_map.get(ent["chunk_id"], "")))
         return hits
 
     def search_hybrid(self, query: str, query_vec, top_k, user, trace_id,
@@ -763,7 +788,7 @@ class MySQLMilvusStore(BaseStore):
         ids = [cid for cid, _ in bm_cands]
         fmt = ",".join(["%s"] * len(ids))
         with self._mysql_cursor_ctx() as cur:
-            cur.execute(f"""SELECT c.chunk_id, c.dept, c.doc_id, c.text, c.page, c.section
+            cur.execute(f"""SELECT c.chunk_id, c.dept, c.doc_id, c.text, c.page, c.section, c.image_id
                 FROM chunk c JOIN doc d ON c.doc_id=d.doc_id
                 WHERE c.chunk_id IN ({fmt})
                   AND d.status='active' AND c.version=d.current_version""", ids)
@@ -772,17 +797,17 @@ class MySQLMilvusStore(BaseStore):
         acl = set(user.acl)
         depts = set(user.dept)
         out = []
-        for cid, dept_json, doc_id, text, page, section in rows:
+        for cid, dept_json, doc_id, text, page, section, image_id in rows:
             cdepts = set(json.loads(dept_json or "[]"))
             doc_acl_hit = any(a in (f"doc:{doc_id}", doc_id, cid) for a in acl)
             if (depts & cdepts) or doc_acl_hit:
                 score = next(s for c, s in bm_cands if c == cid)
-                out.append((score, cid, doc_id, text, page, section))
+                out.append((score, cid, doc_id, text, page, section, image_id or ""))
         out.sort(key=lambda x: -x[0])
         return [ChunkHit(chunk_id=cid, doc_id=doc_id, text=text,
                          score=round(float(s), 4), page=page or 0,
-                         section=section or "", source_doc=doc_id)
-                for s, cid, doc_id, text, page, section in out[:top_n]]
+                         section=section or "", source_doc=doc_id, image_id=image_id)
+                for s, cid, doc_id, text, page, section, image_id in out[:top_n]]
 
     def save_trace(self, trace):
         with self._mysql_cursor_ctx() as cur:

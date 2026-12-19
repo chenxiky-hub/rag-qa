@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     rerank_top_n: int = 5                # 精排后送入上下文的条数上限
     rerank_candidates: int = 8           # 喂给精排器的候选上限(CPU 每+1 约+1.5s,质量损益集中在前几位)
 
+    # ---- 图片理解(P2:架构图/流程图双通道)----
+    image_backend: str = "vlm-api"       # off | vlm-api(走平台网关视觉模型)
+    image_vlm_model: str = "glm"         # 网关注册的视觉模型 ID
+    image_min_kb: int = 5                # 小于此 KB 的图视为图标/装饰,跳过描述(13KB 线条架构图也该保留)
+    image_max_per_doc: int = 20          # 单文档最多描述图片数(成本护栏)
+
     # ---- memory 存储 ----
     sqlite_path: str = "./data/rag_demo.db"
     embed_dim: int = 256                 # hash 模式维度；local BGE-M3 必须 1024
