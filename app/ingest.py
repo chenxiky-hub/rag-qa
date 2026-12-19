@@ -134,17 +134,30 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
             "parent_id": c.parent_id, "dense": vec,
         })
 
-    # 双写：MySQL 事务提交（真相源），Milvus 派生索引随后同步
-    store.save_document(
-        doc_id=doc_id, title=filename, dept=dept, file_hash=fh, version=version,
-        chunker_ver=CHUNKER_VER, embed_model_ver=embedder.version, chunks=chunk_rows)
+    # 双写：MySQL 事务提交（真相源），Milvus 派生索引随后同步。
+    # 任一步失败 -> mark_doc_failed 补偿（版本/文档置 failed + 取消 outbox），
+    # 文档不卡 building，5xx 带因返回给调用方。
+    try:
+        store.save_document(
+            doc_id=doc_id, title=filename, dept=dept, file_hash=fh, version=version,
+            chunker_ver=CHUNKER_VER, embed_model_ver=embedder.version, chunks=chunk_rows)
 
-    if s.is_production_storage:
-        # P0 同步灌 Milvus；P2 改为消费 outbox 的异步 worker
-        store.sync_chunks_to_milvus(doc_id, version)  # type: ignore[attr-defined]
+        if s.is_production_storage:
+            # P0 同步灌 Milvus；P2 改为消费 outbox 的异步 worker
+            store.sync_chunks_to_milvus(doc_id, version)  # type: ignore[attr-defined]
 
-    # 版本软切换：新版本索引就绪后原子切 current_version，瞬间生效
-    store.set_current_version(doc_id, version)
+        # 版本软切换：新版本索引就绪后原子切 current_version，瞬间生效
+        store.set_current_version(doc_id, version)
+    except Exception as e:
+        import logging
+        logging.getLogger("rag").error(
+            "ingest_failed", extra={"doc_id": doc_id, "version": version,
+                                    "reason": f"{type(e).__name__}: {e}"})
+        try:
+            store.mark_doc_failed(doc_id, version, reason=f"{type(e).__name__}: {e}")
+        except Exception:
+            pass   # 补偿失败不影响原始异常抛出
+        raise
 
     return {
         "doc_id": doc_id, "version": version,

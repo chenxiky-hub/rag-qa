@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     mysql_user: str = "rag"
     mysql_password: str = ""
     mysql_db: str = "rag_qa"
+    mysql_pool_size: int = 4           # 连接池大小;峰值 1-3 QPS 单机 4 足够,多 worker 部署时可调大
     milvus_uri: str = "http://127.0.0.1:19530"
     milvus_collection: str = "rag_chunk_hash_v1"
     milvus_alias: str = "rag_chunk"

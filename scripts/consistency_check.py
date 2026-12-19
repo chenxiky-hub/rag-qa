@@ -27,13 +27,18 @@ def main():
     s = get_settings()
     store = MySQLMilvusStore(s)
 
-    with store.mysql.cursor() as cur:
+    conn = store._mysql_pool.acquire()
+    try:
+        cur = conn.cursor()
         cur.execute("SELECT doc_id,current_version FROM doc WHERE status='active'")
         version_map = dict(cur.fetchall())
         cur.execute("SELECT chunk_id,doc_id,version FROM chunk")
         rows = cur.fetchall()
         cur.execute("SELECT event_id,status,retry_count FROM outbox WHERE status='pending'")
         pending = cur.fetchall()
+        cur.close()
+    finally:
+        store._mysql_pool.release(conn)
 
     expected = {r[0] for r in rows
                 if version_map.get(r[1]) == r[2]}   # 只认 current_version

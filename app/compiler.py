@@ -101,10 +101,16 @@ def _doc_chunk_texts(store, doc_id: str, version: int) -> list[str]:
             "SELECT text FROM chunk WHERE doc_id=? AND version=? ORDER BY seq",
             (doc_id, version)).fetchall()
         return [r["text"] for r in rows]
-    with store.mysql.cursor() as cur:  # mysql_milvus 后端
+    conn = store._mysql_pool.acquire()
+    try:
+        cur = conn.cursor()
         cur.execute("SELECT text FROM chunk WHERE doc_id=%s AND version=%s ORDER BY seq",
                     (doc_id, version))
-        return [r[0] for r in cur.fetchall()]
+        rows = cur.fetchall()
+        cur.close()
+    finally:
+        store._mysql_pool.release(conn)
+    return [r[0] for r in rows]
 
 
 def _doc_dept(store, doc_id: str) -> list[str]:
@@ -113,7 +119,12 @@ def _doc_dept(store, doc_id: str) -> list[str]:
         row = store._conn.execute(
             "SELECT dept FROM doc WHERE doc_id=?", (doc_id,)).fetchone()
         return json.loads(row["dept"] or "[]") if row else []
-    with store.mysql.cursor() as cur:
+    conn = store._mysql_pool.acquire()
+    try:
+        cur = conn.cursor()
         cur.execute("SELECT dept FROM doc WHERE doc_id=%s", (doc_id,))
         row = cur.fetchone()
-        return json.loads(row[0] or "[]") if row else []
+        cur.close()
+    finally:
+        store._mysql_pool.release(conn)
+    return json.loads(row[0] or "[]") if row else []

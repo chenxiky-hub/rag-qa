@@ -41,11 +41,16 @@ def build(store: MySQLMilvusStore, new_collection: str) -> int:
     idx.add_index(field_name="dense", index_type="AUTOINDEX", metric_type="COSINE")
     client.create_collection(new_collection, schema=schema, index_params=idx)
 
-    with store.mysql.cursor() as cur:
+    conn = store._mysql_pool.acquire()
+    try:
+        cur = conn.cursor()
         cur.execute("""SELECT c.chunk_id,c.doc_id,c.version,c.dept,c.text,c.page,c.section,d.current_version
             FROM chunk c JOIN doc d ON c.doc_id=d.doc_id
             WHERE d.status='active' AND c.version=d.current_version""")
         rows = cur.fetchall()
+        cur.close()
+    finally:
+        store._mysql_pool.release(conn)
     total = 0
     batch = 256
     for i in range(0, len(rows), batch):
@@ -81,10 +86,15 @@ def main():
     print(f"已灌入 {n} 条 chunk")
 
     # 校验：与 MySQL 期望数量一致、随机抽查可检索
-    with store.mysql.cursor() as cur:
+    conn = store._mysql_pool.acquire()
+    try:
+        cur = conn.cursor()
         cur.execute("""SELECT COUNT(*) FROM chunk c JOIN doc d ON c.doc_id=d.doc_id
             WHERE d.status='active' AND c.version=d.current_version""")
         expected = cur.fetchone()[0]
+        cur.close()
+    finally:
+        store._mysql_pool.release(conn)
     ok = n == expected
     print(f"校验：MySQL 期望 {expected}，Milvus 实到 {n} → {'通过' if ok else '不一致'}")
     if not ok:

@@ -76,47 +76,14 @@ def health():
 
 @router.get("/metrics")
 def metrics(request: Request = None, token: str = ""):
-    """归因看板数据源：bad case 数、平均耗时、各阶段 P50/P99、成本汇总。
+    """归因看板数据源:bad case 数、各阶段 P50/P99、tokens 合计。
 
-    P0 从 qa_trace 直接聚合（千人规模量级足够），P2 可接 Prometheus。
+    优化(2026-12-19):计数/点踩/tokens 由存储层 SQL 聚合(主表一次算),
+    阶段分位数取最近 5000 条(ts 索引截断扫描)——不再全表拉行到 Python。
+    P2 可接 Prometheus。
     """
     current_user(request, token)
-    store = get_store()
-    import json
-
-    # 兼容两种后端：memory(SQLite _conn) / mysql_milvus(self.mysql)
-    if hasattr(store, "_conn"):
-        rows = store._conn.execute(
-            "SELECT trace_id,stages,latency_breakdown,cost,feedback FROM qa_trace"
-        ).fetchall()
-        records = [dict(r) for r in rows]
-    else:
-        with store._mysql_cursor_ctx() as cur:
-            cur.execute("SELECT trace_id,stages,latency_breakdown,cost,feedback FROM qa_trace")
-            cols = [d[0] for d in cur.description]
-            records = [dict(zip(cols, r)) for r in cur.fetchall()]
-    if not records:
-        return {"total": 0, "bad_cases": 0, "stages_ms": {}, "total_tokens": 0}
-    stages_ms: dict[str, list] = {}
-    bad, tokens = 0, 0
-    for r in records:
-        lat = json.loads(r["latency_breakdown"] or "{}")
-        for k, v in lat.items():
-            stages_ms.setdefault(k, []).append(v)
-        cost = json.loads(r["cost"] or "{}")
-        tokens += cost.get("total_tokens", 0)
-        if r["feedback"] in ("bad", "wrong", "irrelevant"):
-            bad += 1
-    def pct(vals, p):
-        if not vals:
-            return 0
-        s = sorted(vals)
-        return s[min(len(s) - 1, int(len(s) * p / 100))]
-    return {
-        "total": len(records), "bad_cases": bad, "total_tokens": tokens,
-        "stages_ms": {k: {"p50": pct(v, 50), "p99": pct(v, 99), "samples": len(v)}
-                      for k, v in stages_ms.items()},
-    }
+    return get_store().metrics_aggregate()
 
 
 # ---------------- 鉴权 ----------------
@@ -237,7 +204,17 @@ async def upload(
         dept_list = [dept_raw] if dept_raw else user.dept
     if not dept_list:
         dept_list = user.dept   # 兜底：文档至少归属上传者的部门，避免孤儿文档
-    result = ingest_document(file.filename, data, dept_list)
+    try:
+        result = ingest_document(file.filename, data, dept_list)
+    except Exception as e:
+        # 状态机 failed 态已由 ingest 补偿落库;这里给调用方可查的失败响应
+        rid = getattr(request.state, "request_id", "") if request else ""
+        log.error("upload_failed", extra={"request_id": rid,
+                                          "filename": file.filename,
+                                          "reason": f"{type(e).__name__}: {e}"})
+        return JSONResponse(status_code=500, content={
+            "detail": f"入库失败已回滚并标记 failed: {type(e).__name__}",
+            "request_id": rid, "doc_status": "failed"})
     return JSONResponse(result)
 
 

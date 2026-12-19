@@ -110,6 +110,12 @@ class MemoryStore(BaseStore):
             trace_id TEXT PRIMARY KEY, user_id TEXT, dept TEXT, query TEXT,
             ts TEXT, stages TEXT, answer TEXT, feedback TEXT,
             latency_breakdown TEXT, cost TEXT);
+        CREATE TABLE IF NOT EXISTS qa_trace_archive (
+            trace_id TEXT PRIMARY KEY, user_id TEXT, dept TEXT, query TEXT,
+            ts TEXT, stages TEXT, answer TEXT, feedback TEXT,
+            latency_breakdown TEXT, cost TEXT, archived_at TEXT);
+        CREATE INDEX IF NOT EXISTS idx_qa_trace_ts ON qa_trace(ts);
+        CREATE INDEX IF NOT EXISTS idx_qa_trace_fb ON qa_trace(feedback);
         CREATE TABLE IF NOT EXISTS vec_cache (
             chunk_id TEXT PRIMARY KEY, embed_ver TEXT, dim INT, vec BLOB);
         """)
@@ -374,14 +380,74 @@ class MemoryStore(BaseStore):
                  "stages": json.loads(r["stages"] or "{}"),
                  "cost": json.loads(r["cost"] or "{}")} for r in rows]
 
+    def mark_doc_failed(self, doc_id: str, version: int, reason: str = "") -> None:
+        """失败态落库:version/doc 置 failed,取消该版本未投递的 outbox 事件。
+
+        只在版本尚未 active 时才置 failed——已 active 的文档不受补偿逻辑影响。
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE doc_version SET status='failed' WHERE doc_id=? AND version=?",
+                (doc_id, version))
+            cur = self._conn.execute(
+                "SELECT current_version, status FROM doc WHERE doc_id=?", (doc_id,))
+            row = cur.fetchone()
+            if row and row["status"] != "active":
+                self._conn.execute(
+                    "UPDATE doc SET status='failed' WHERE doc_id=?", (doc_id,))
+            self._conn.execute(
+                "UPDATE outbox SET status='cancelled' WHERE status='pending'"
+                " AND json_extract(payload, '$.doc_id')=? AND json_extract(payload, '$.version')=?",
+                (doc_id, version))
+            self._conn.commit()
+
     def archive_traces(self, days: int) -> int:
-        """trace 保留期治理：超期记录归档删除，避免 MySQL JSON 字段无限膨胀。"""
+        """trace 保留期治理：超期记录搬 qa_trace_archive 后删除(不丢数据)。"""
         from datetime import timedelta
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
         with self._lock:
+            cur = self._conn.execute(
+                """INSERT OR IGNORE INTO qa_trace_archive
+                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                    latency_breakdown,cost,archived_at)
+                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                          latency_breakdown,cost, ?
+                   FROM qa_trace WHERE ts < ?""",
+                (datetime.now().isoformat(), cutoff))
             cur = self._conn.execute("DELETE FROM qa_trace WHERE ts < ?", (cutoff,))
             self._conn.commit()
             return cur.rowcount
+
+    def metrics_aggregate(self) -> dict:
+        """SQL 聚合代替全表扫描;阶段分位数取最近 5000 条(ts 索引截断)。"""
+        with self._lock:
+            total, bad, tokens = self._conn.execute(
+                """SELECT COUNT(*),
+                          SUM(CASE WHEN feedback IN ('bad','wrong','irrelevant')
+                               THEN 1 ELSE 0 END),
+                          COALESCE(SUM(json_extract(cost, '$.total_tokens')), 0)
+                   FROM qa_trace""").fetchone()
+            if not total:
+                return {"total": 0, "bad_cases": 0, "total_tokens": 0, "stages_ms": {}}
+            rows = self._conn.execute(
+                """SELECT latency_breakdown FROM qa_trace
+                   ORDER BY ts DESC LIMIT 5000""").fetchall()
+        stages_ms = {}
+        for r in rows:
+            try:
+                lat = json.loads(r["latency_breakdown"] or "{}")
+            except Exception:
+                continue
+            for k, v in lat.items():
+                stages_ms.setdefault(k, []).append(float(v))
+        stages = {}
+        for k, vals in stages_ms.items():
+            vals.sort()
+            stages[k] = {"p50": vals[len(vals) // 2],
+                         "p99": vals[min(len(vals) - 1, int(len(vals) * 0.99))],
+                         "samples": len(vals)}
+        return {"total": total, "bad_cases": bad or 0,
+                "total_tokens": int(tokens or 0), "stages_ms": stages}
 
 
 # ============================================================
@@ -403,16 +469,68 @@ def _dept_to_pipe(dept) -> str:
     return "|" + "|".join(str(d) for d in dept) + "|" if dept else "|"
 
 
+class _MySQLPool:
+    """极简 MySQL 连接池(纯标准库,零新依赖)。
+
+    - 预建 pool_size 条连接,LIFO 复用(热连接优先)
+    - 借出时 ping 活检,坏连接重造;池耗尽时新建临时连接不阻塞业务
+    - 归还时活检出坏连接则丢弃重造,保证池内常驻连接健康
+    """
+
+    def __init__(self, connect_fn, pool_size: int = 4):
+        import queue
+        self._connect_fn = connect_fn
+        self._pool = queue.LifoQueue(maxsize=pool_size)
+        for _ in range(pool_size):
+            self._pool.put(self._new_conn())
+
+    def _new_conn(self):
+        return self._connect_fn()
+
+    def acquire(self, timeout: float = 10.0):
+        try:
+            conn = self._pool.get(timeout=timeout)
+        except Exception:
+            return self._new_conn()   # 池耗尽:临时连接兜底,不阻塞业务
+        try:
+            conn.ping(reconnect=True)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = self._new_conn()
+        return conn
+
+    def release(self, conn) -> None:
+        try:
+            conn.ping(reconnect=True)
+            self._pool.put(conn, block=False)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            try:
+                self._pool.put(self._new_conn(), block=False)
+            except Exception:
+                pass   # 池满:丢弃,下次 acquire 走临时连接路径
+
+
 class MySQLMilvusStore(BaseStore):
     def __init__(self, settings):
         self.s = settings
         import pymysql
         from pymilvus import MilvusClient
-        self._mysql_lock = threading.RLock()
-        self.mysql = pymysql.connect(
-            host=settings.mysql_host, port=settings.mysql_port,
-            user=settings.mysql_user, password=settings.mysql_password,
-            database=settings.mysql_db, charset="utf8mb4", autocommit=False)
+
+        def _connect():
+            return pymysql.connect(
+                host=settings.mysql_host, port=settings.mysql_port,
+                user=settings.mysql_user, password=settings.mysql_password,
+                database=settings.mysql_db, charset="utf8mb4", autocommit=False)
+
+        self._mysql_pool = _MySQLPool(
+            _connect, pool_size=max(2, int(getattr(settings, "mysql_pool_size", 4))))
         self.milvus = MilvusClient(uri=settings.milvus_uri)
         self.collection = settings.milvus_alias   # 应用只认 alias
         # BM25 关键词路(方案 A):内存索引,真相源 MySQL 加载,写删同步维护。
@@ -420,7 +538,31 @@ class MySQLMilvusStore(BaseStore):
         from app.retrieval import BM25Index
         self._bm25 = BM25Index()
         self._bm25_lock = threading.RLock()
+        self._ensure_trace_schema()
         self._bm25_load_from_mysql()
+
+    def _ensure_trace_schema(self):
+        """幂等补建 trace 优化结构:归档表 + ts/feedback 索引(存量库直接受益)。"""
+        conn = self._mysql_pool.acquire()
+        try:
+            cur = conn.cursor()
+            cur.execute("""CREATE TABLE IF NOT EXISTS qa_trace_archive (
+                trace_id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64), dept TEXT,
+                query MEDIUMTEXT, ts DATETIME, stages JSON, answer MEDIUMTEXT,
+                feedback VARCHAR(16), latency_breakdown JSON, cost JSON,
+                archived_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
+            try:
+                cur.execute("ALTER TABLE qa_trace ADD INDEX idx_qa_trace_ts (ts)")
+            except Exception:
+                pass   # 1061 已存在
+            try:
+                cur.execute("ALTER TABLE qa_trace ADD INDEX idx_qa_trace_fb (feedback)")
+            except Exception:
+                pass
+            conn.commit()
+            cur.close()
+        finally:
+            self._mysql_pool.release(conn)
 
     def _bm25_load_from_mysql(self):
         """启动时从真相源加载 active 版本 chunk 进 BM25 索引(与 Milvus 同源可重建)。"""
@@ -437,44 +579,27 @@ class MySQLMilvusStore(BaseStore):
     # FastAPI sync 端点跑线程池：多线程共用一条 pymysql 连接会导致
     # "Packet sequence number wrong" → 连接报废 → 全站 500（真实故障复现过）。
     # 修复：锁串行化 + 断线 ping 重连 + 事务型操作统一走 mysql_txn。
-    def _mysql_cursor(self):
-        """获取可用游标（断线自动重连）。调用方持有 _mysql_lock。"""
-        try:
-            self.mysql.ping(reconnect=True)
-        except Exception:
-            self._mysql_reconnect()
-        return self.mysql.cursor()
-
-    def _mysql_reconnect(self):
-        try:
-            self.mysql.close()
-        except Exception:
-            pass
-        self.mysql = pymysql.connect(
-            host=self.s.mysql_host, port=self.s.mysql_port,
-            user=self.s.mysql_user, password=self.s.mysql_password,
-            database=self.s.mysql_db, charset="utf8mb4", autocommit=False)
-
     def mysql_txn(self, fn):
-        """事务型操作统一入口：锁 + 重连 + 提交/回滚。
-        fn(cursor) 在锁内执行，异常回滚并重抛。"""
-        with self._mysql_lock:
-            cur = self._mysql_cursor()
+        """事务型操作统一入口：池借连接 + 提交/回滚 + 归还。
+        fn(cursor, conn) 在连接内执行（需事务级多语句时用 conn），异常回滚并重抛。"""
+        conn = self._mysql_pool.acquire()
+        cur = conn.cursor()
+        try:
+            result = fn(cur, conn)
+            conn.commit()
+            return result
+        except Exception:
             try:
-                result = fn(cur)
-                self.mysql.commit()
-                return result
+                conn.rollback()
             except Exception:
-                try:
-                    self.mysql.rollback()
-                except Exception:
-                    self._mysql_reconnect()
-                raise
-            finally:
-                try:
-                    cur.close()
-                except Exception:
-                    pass
+                pass
+            raise
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+            self._mysql_pool.release(conn)
 
     def _mysql_cursor_ctx(self):
         """线程安全游标上下文：进锁 + ping 重连 + 提交/回滚 + 出锁关闭。
@@ -485,28 +610,28 @@ class MySQLMilvusStore(BaseStore):
         return MySQLMilvusStore._SafeCursor(self)
 
     class _SafeCursor:
-        def __init__(self, store):
+        """池化游标上下文:借连接 -> 用 -> 事务收尾 -> 还连接。"""
+
+        def __init__(self, store, conn=None):
             self.store = store
+            self._preborrowed = conn   # 事务复用:外部已借出的连接,退出时只还游标不还连接
         def __enter__(self):
-            self.store._mysql_lock.acquire()
-            try:
-                self.store.mysql.ping(reconnect=True)
-            except Exception:
-                self.store._mysql_reconnect()
-            self.cur = self.store.mysql.cursor()
+            self.conn = self._preborrowed or self.store._mysql_pool.acquire()
+            self.cur = self.conn.cursor()
             return self.cur
         def __exit__(self, exc_type, exc, tb):
             try:
                 if exc_type is None:
-                    self.store.mysql.commit()
+                    self.conn.commit()
                 else:
                     try:
-                        self.store.mysql.rollback()
+                        self.conn.rollback()
                     except Exception:
                         pass
                 self.cur.close()
             finally:
-                self.store._mysql_lock.release()
+                if not self._preborrowed:
+                    self.store._mysql_pool.release(self.conn)
             return False
 
     def save_document(self, doc_id, title, dept, file_hash, version, chunker_ver,
@@ -533,8 +658,7 @@ class MySQLMilvusStore(BaseStore):
             # outbox：DB 提交后由 worker 投递到 Milvus，幂等 upsert
             self.enqueue(f"{doc_id}:v{version}:index", "index_document",
                          {"doc_id": doc_id, "version": version})
-            self.mysql.commit()
-
+    
     def sync_chunks_to_milvus(self, doc_id: str, version: int):
         """由 worker 调用：从 MySQL 读 chunk 原文 → embed → upsert Milvus。
         真实项目应异步消费 outbox；P0 同步执行便于验证。
@@ -577,8 +701,7 @@ class MySQLMilvusStore(BaseStore):
                         (doc_id, version))
             cur.execute("UPDATE doc_version SET status='active' WHERE doc_id=%s AND version=%s",
                         (doc_id, version))
-            self.mysql.commit()
-
+    
     def search(self, query_vec, top_k, user, trace_id):
         user_depts = set(user.dept)
         user_acl = set(user.acl)   # 文档级授权按 doc_id 匹配，与部门是两个维度
@@ -672,8 +795,7 @@ class MySQLMilvusStore(BaseStore):
                 trace.query, trace.ts, json.dumps(trace.stages, ensure_ascii=False),
                 trace.answer, trace.feedback,
                 json.dumps(trace.latency_breakdown), json.dumps(trace.cost)))
-            self.mysql.commit()
-
+    
     def get_trace(self, trace_id):
         with self._mysql_cursor_ctx() as cur:
             cur.execute("SELECT * FROM qa_trace WHERE trace_id=%s", (trace_id,))
@@ -749,7 +871,6 @@ class MySQLMilvusStore(BaseStore):
             cur.execute("UPDATE qa_trace SET feedback=%s WHERE trace_id=%s",
                         (feedback, trace_id))
             affected = cur.rowcount
-        self.mysql.commit()
         return affected > 0
 
     def list_bad_cases(self, limit=100):
@@ -763,12 +884,85 @@ class MySQLMilvusStore(BaseStore):
                  "answer": r[6], "feedback": r[7], "cost": json.loads(r[8] or "{}")}
                 for r in rows]
 
-    def archive_traces(self, days: int) -> int:
+    def metrics_aggregate(self) -> dict:
+        """SQL 聚合代替全表扫描:计数/点踩/tokens 主表一次算;
+        阶段分位数取最近 5000 条(ts 索引截断扫描,P99 反映近期)。"""
         with self._mysql_cursor_ctx() as cur:
+            cur.execute("""SELECT COUNT(*),
+                                  SUM(CASE WHEN feedback IN ('bad','wrong','irrelevant')
+                                       THEN 1 ELSE 0 END),
+                                  COALESCE(SUM(CAST(JSON_EXTRACT(cost, '$.total_tokens')
+                                            AS UNSIGNED)), 0)
+                           FROM qa_trace""")
+            total, bad, tokens = cur.fetchone()
+            if not total:
+                return {"total": 0, "bad_cases": 0, "total_tokens": 0, "stages_ms": {}}
+            cur.execute("""SELECT latency_breakdown FROM qa_trace
+                           WHERE latency_breakdown IS NOT NULL
+                           ORDER BY ts DESC LIMIT 5000""")
+            rows = cur.fetchall()
+        stages_ms = {}
+        for r in rows:
+            try:
+                lat = json.loads(r[0] or "{}")
+            except Exception:
+                continue
+            for k, v in lat.items():
+                try:
+                    stages_ms.setdefault(k, []).append(float(v))
+                except (TypeError, ValueError):
+                    continue
+        stages = {}
+        for k, vals in stages_ms.items():
+            vals.sort()
+            stages[k] = {"p50": round(vals[len(vals) // 2], 2),
+                         "p99": round(vals[min(len(vals) - 1, int(len(vals) * 0.99))], 2),
+                         "samples": len(vals)}
+        return {"total": total, "bad_cases": bad or 0,
+                "total_tokens": int(tokens or 0), "stages_ms": stages}
+
+    def mark_doc_failed(self, doc_id: str, version: int, reason: str = "") -> None:
+        """失败态落库(MySQL):version/doc 置 failed + 取消该版本 pending outbox。
+
+        同一事务内完成;已 active 的文档不回置 failed(只影响本次构建)。
+        """
+        import json as _json
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                "UPDATE doc_version SET status='failed' WHERE doc_id=%s AND version=%s",
+                (doc_id, version))
+            cur.execute("SELECT status FROM doc WHERE doc_id=%s", (doc_id,))
+            row = cur.fetchone()
+            if row and (row[0] if isinstance(row, (tuple, list)) else row.get("status")) != "active":
+                cur.execute("UPDATE doc SET status='failed' WHERE doc_id=%s", (doc_id,))
+            cur.execute(
+                """UPDATE outbox SET status='cancelled' WHERE status='pending'
+                   AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.doc_id'))=%s
+                   AND JSON_UNQUOTE(JSON_EXTRACT(payload, '$.version'))=%s""",
+                (doc_id, str(version)))
+            cur.execute(
+                "INSERT IGNORE INTO outbox(event_id,payload,status,retry_count,created_at)"
+                " VALUES (%s,%s,'pending',0,NOW())",
+                ("fail-" + doc_id + "-" + str(version),
+                 _json.dumps({"type": "doc_failed", "doc_id": doc_id,
+                              "version": version, "reason": reason[:500]})))
+        log = __import__("logging").getLogger("rag")
+        log.warning("doc_marked_failed", extra={"doc_id": doc_id, "version": version,
+                                                "reason": reason[:200]})
+
+    def archive_traces(self, days: int) -> int:
+        """超期 trace 先搬 qa_trace_archive 再删(同事务,可回溯不丢数据)。"""
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                """INSERT IGNORE INTO qa_trace_archive
+                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                    latency_breakdown,cost)
+                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                          latency_breakdown,cost
+                   FROM qa_trace WHERE ts < DATE_SUB(NOW(), INTERVAL %s DAY)""", (days,))
             cur.execute("DELETE FROM qa_trace WHERE ts < DATE_SUB(NOW(), INTERVAL %s DAY)",
                         (days,))
             affected = cur.rowcount
-        self.mysql.commit()
         return affected
 
 
