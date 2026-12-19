@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     # ---- 图片理解(P2:架构图/流程图双通道)----
     image_backend: str = "vlm-api"       # off | vlm-api(走平台网关视觉模型)
     image_vlm_model: str = "glm"         # 网关注册的视觉模型 ID
-    image_min_kb: int = 5                # 小于此 KB 的图视为图标/装饰,跳过描述(13KB 线条架构图也该保留)
+    image_min_kb: int = 2                # 小于此 KB 视为图标/装饰(PIL 线条架构图约 4KB,勿设高)
     image_max_per_doc: int = 20          # 单文档最多描述图片数(成本护栏)
 
     # ---- memory 存储 ----

@@ -19,12 +19,34 @@ export default function Knowledge({ dept }) {
     const file = e.target.files?.[0]
     if (!file) return
     setBusy(true); setMsg('')
+    // 分阶段进度:上传请求本身黑盒,按大小估算文案切换(真实阶段由后端异步完成)
+    const sizeMb = file.size / 1048576
+    let phase = 1
+    setMsg(`⏳ [1/3] 上传并解析 ${file.name}(${sizeMb.toFixed(1)}MB)…`)
+    const timer = setInterval(() => {
+      phase += 1
+      const labels = {
+        2: `⏳ [2/3] 切片与向量化(${sizeMb.toFixed(1)}MB 大文档约需 10-40s)…`,
+        3: '⏳ [3/3] 写入索引并发布版本…',
+      }
+      if (labels[phase]) setMsg(labels[phase])
+      if (phase >= 4) clearInterval(timer)
+    }, 12000)
     try {
       const d = deptInput.split(',').map(s => s.trim()).filter(Boolean)
       const r = await upload(file, d)
-      setMsg(`入库成功：${r.chunk_count} 个切片，版本 v${r.version}，doc_id ${r.doc_id}`)
+      clearInterval(timer)
+      const pending = r.images_pending
+        ? '📄 图片描述正在后台生成(约 10-30s 后可检索图片内容)'
+        : ''
+      setMsg(`✅ 入库成功：${r.chunk_count} 个切片，版本 v${r.version}，doc_id ${r.doc_id}。${pending}`)
+      toast(`「${file.name}」入库完成`, 'success')
       await load()
-    } catch (err) { setMsg('上传失败：' + err.message) }
+    } catch (err) {
+      clearInterval(timer)
+      setMsg('上传失败：' + err.message)
+      toast('上传失败：' + err.message, 'error')
+    }
     finally { setBusy(false); e.target.value = '' }
   }
 

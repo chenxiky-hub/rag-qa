@@ -674,6 +674,44 @@ class MySQLMilvusStore(BaseStore):
             self.enqueue(f"{doc_id}:v{version}:index", "index_document",
                          {"doc_id": doc_id, "version": version})
     
+    def append_image_chunk(self, doc_id: str, version: int, ch: dict) -> None:
+        """图片描述 chunk 异步追加(文字部分已 active,不动版本指针)。
+
+        MySQL upsert(chunk_id 幂等) + Milvus upsert 同 id(向量空间同一 collection)。
+        失败只记日志不抛——后台任务,下次重新入库该文档可补。
+        """
+        import logging
+        _log = logging.getLogger("rag")
+        try:
+            with self._mysql_cursor_ctx() as cur:
+                cur.execute("""INSERT INTO chunk
+                    (chunk_id,doc_id,version,seq,chunk_hash,text,page,section,dept,parent_id,image_id)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON DUPLICATE KEY UPDATE chunk_hash=VALUES(chunk_hash),text=VALUES(text),
+                    image_id=VALUES(image_id)""",
+                    (ch["chunk_id"], doc_id, version, ch["seq"], ch["chunk_hash"],
+                     ch["text"], ch.get("page", 0), ch.get("section", ""),
+                     json.dumps(ch.get("dept", []), ensure_ascii=False),
+                     ch.get("parent_id", ""), ch.get("image_id", "")))
+            if hasattr(self, "milvus") and self.milvus is not None:
+                self.milvus.upsert(collection_name=self.collection, data=[{
+                    "chunk_id": ch["chunk_id"], "doc_id": doc_id,
+                    "version": version, "text": ch["text"],
+                    "dept": _dept_to_pipe(json.dumps(ch.get("dept", []),
+                                                     ensure_ascii=False)),
+                    "dense": ch["dense"],
+                    "page": ch.get("page", 0), "section": ch.get("section", ""),
+                }])
+            # BM25 sparse 路同步维护(否则图片描述走 BM25 召不回)
+            with self._bm25_lock:
+                self._bm25.remove(ch["chunk_id"])
+                self._bm25.add(ch["chunk_id"], ch["text"] or "")
+            _log.info("image_chunk_appended", extra={"doc_id": doc_id,
+                                                     "chunk_id": ch["chunk_id"]})
+        except Exception as e:
+            _log.error("image_chunk_append_failed", extra={"doc_id": doc_id,
+                                                           "reason": str(e)[:200]})
+
     def sync_chunks_to_milvus(self, doc_id: str, version: int):
         """由 worker 调用：从 MySQL 读 chunk 原文 → embed → upsert Milvus。
         真实项目应异步消费 outbox；P0 同步执行便于验证。

@@ -246,6 +246,54 @@ def _process_images(doc_id: str, images: list[tuple[bytes, str]]) -> list[dict]:
     return result
 
 
+
+def _ingest_images_background(doc_id: str, version: int, data: bytes,
+                              filename: str, pages, embedder, dept) -> None:
+    """后台线程:抽图→VLM 描述→逐条追加入库。绝不抛出(线程内自兜底)。"""
+    import logging
+    import threading
+    _log = logging.getLogger("rag")
+    try:
+        from app.config import get_settings
+        from app.store import get_store
+        s = get_settings()
+        if s.image_backend == "off":
+            return
+        if filename.lower().endswith(".docx"):
+            images = _extract_images_docx(data)
+        elif filename.lower().endswith(".pptx"):
+            images = _extract_images_pptx(data)
+        elif filename.lower().endswith(".pdf"):
+            empty_pages = {p.page for p in pages
+                           if p.text.startswith("[第") and "疑似扫描件" in p.text}
+            images = _render_pdf_pages(data, empty_pages) if empty_pages else []
+        else:
+            images = []
+        if not images:
+            return
+        img_infos = _process_images(doc_id, images)
+        store = get_store()
+        for k, info in enumerate(img_infos):
+            desc_text = (f"[图片内容描述|{info['image_id']}] " + info["desc"])
+            seq = 100000 + k      # 高段位 seq,避免与文字 chunk 冲突
+            cid = hashlib.sha256(
+                f"{doc_id}:{version}:{seq}".encode()).hexdigest()[:32]
+            vec = embedder.embed([desc_text])[0]
+            store.append_image_chunk(doc_id, version, {
+                "chunk_id": cid, "seq": seq,
+                "chunk_hash": hashlib.sha256(
+                    normalize(desc_text).encode()).hexdigest(),
+                "text": desc_text, "page": 0, "section": "图片",
+                "parent_id": "", "dense": vec,
+                "dept": dept, "image_id": info["image_id"],
+            })
+        _log.info("image_chunks_added_async", extra={"doc_id": doc_id,
+                                                     "count": len(img_infos)})
+    except Exception as e:
+        _log.error("image_ingest_background_failed", extra={"doc_id": doc_id,
+                                                            "reason": str(e)[:200]})
+
+
 def _parse_any(data: bytes, filename: str = "") -> list[PageText]:
     """入库统一入口:先按扩展名分派,无匹配再按内容兜底(UTF-8 文本/二进制 PDF)。"""
     import os
@@ -320,42 +368,14 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
     # 双写：MySQL 事务提交（真相源），Milvus 派生索引随后同步。
     # 任一步失败 -> mark_doc_failed 补偿（版本/文档置 failed + 取消 outbox），
     # 文档不卡 building，5xx 带因返回给调用方。
-    # 图片双通道(P2):内嵌图/空文本页 → VLM 描述 chunk + 原图落盘。
-    # 在 save_document 之前把图片 chunk 并入 chunk_rows,同事务一致入库。
+    # 图片双通道(P2):异步化——文字先入库可检索,图片描述后台线程补齐
+    # (大 PDF 上传立即返回,不再同步等 VLM;补齐后追加同版本,chunk 幂等)。
+    has_images_hint = (
+        (filename.lower().endswith(".docx") and b"\x89PNG" in data[:2_000_000])
+        or (filename.lower().endswith(".pptx") and b"media/" in data[:100_000])
+        or (filename.lower().endswith(".pdf")))
+    images_pending = False
     try:
-        images: list[tuple[bytes, str]] = []
-        text_like = filename.lower().endswith((".txt", ".md", ".text"))
-        if filename.lower().endswith(".docx"):
-            images = _extract_images_docx(data)
-        elif filename.lower().endswith(".pptx"):
-            images = _extract_images_pptx(data)
-        elif filename.lower().endswith(".pdf"):
-            empty_pages = {p.page for p in pages
-                           if p.text.startswith("[第") and "疑似扫描件" in p.text}
-            if empty_pages:
-                images = _render_pdf_pages(data, empty_pages)
-        if images and not text_like:
-            img_infos = _process_images(doc_id, images)
-            for k, info in enumerate(img_infos):
-                desc_text = (f"[图片内容描述|{info['image_id']}] " + info["desc"])
-                seq = len(chunk_rows) + k + 1
-                cid = hashlib.sha256(
-                    f"{doc_id}:{version}:{seq}".encode()).hexdigest()[:32]
-                vec = embedder.embed([desc_text])[0]   # 描述同样语义向量化进 Milvus
-                chunk_rows.append({
-                    "chunk_id": cid, "seq": seq,
-                    "chunk_hash": hashlib.sha256(
-                        normalize(desc_text).encode()).hexdigest(),
-                    "text": desc_text, "page": 0, "section": "图片",
-                    "parent_id": "", "dense": vec,
-                    "image_id": info["image_id"],
-                })
-            if img_infos:
-                import logging as _lg
-                _lg.getLogger("rag").info("image_chunks_added",
-                                          extra={"doc_id": doc_id,
-                                                 "count": len(img_infos)})
-
         store.save_document(
             doc_id=doc_id, title=filename, dept=dept, file_hash=fh, version=version,
             chunker_ver=CHUNKER_VER, embed_model_ver=embedder.version, chunks=chunk_rows)
@@ -366,6 +386,14 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
 
         # 版本软切换：新版本索引就绪后原子切 current_version，瞬间生效
         store.set_current_version(doc_id, version)
+
+        # 图片描述后台补齐(daemon 线程,失败自兜底,不影响已 active 的文字部分)
+        import threading as _th
+        _th.Thread(
+            target=_ingest_images_background,
+            args=(doc_id, version, data, filename, pages, embedder, dept),
+            name=f"img-ingest-{doc_id[:8]}", daemon=True).start()
+        images_pending = True
     except Exception as e:
         import logging
         logging.getLogger("rag").error(
@@ -380,5 +408,6 @@ def ingest_document(filename: str, data: bytes, dept: list[str]) -> dict:
     return {
         "doc_id": doc_id, "version": version,
         "chunk_count": len(chunk_rows), "status": "active",
+        "images_pending": images_pending,
         "message": f"入库完成（backend={s.storage_backend}, embed={embedder.version}）",
     }
