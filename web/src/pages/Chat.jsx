@@ -2,6 +2,9 @@ import React, { useState } from 'react'
 import { chat, getTrace, sendFeedback, search, getToken } from '../api.js'
 import { toast } from '../ui.jsx'
 
+// 气泡内图片缩略条布局
+const bubbleImgsStyle = { display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }
+
 // ---------- 五层归因:阶段名 → 中文标题 + 摘要渲染 ----------
 const STAGE_NO = { embed: '嵌入', recall_dense: 'L1', recall_sparse: 'L1', fuse_rrf: 'L1',
   rerank: 'L2', truncate: 'L3', generate: 'L5' }
@@ -160,6 +163,25 @@ export default function Chat() {
             <div key={i} className={`msg ${m.role} ${m.error ? 'err' : ''}`}>
               <div className="who">{m.role === 'user' ? '我' : '助手'}</div>
               <div className="bubble">{m.text}</div>
+              {m.data?.citations?.some(c => c.image_id) &&
+                <div className="bubble-imgs" style={bubbleImgsStyle}>
+                  {m.data.citations.filter(c => c.image_id).map(c =>
+                    <img key={c.chunk_id}
+                      src={`/api/images/${c.doc_id}/${c.image_id}.png?token=${getToken()}`}
+                      alt={c.image_id} title={`${c.marker} ${c.source_doc} — 点击放大`}
+                      style={{ maxHeight: 180, maxWidth: '32%', objectFit: 'contain',
+                               borderRadius: 8, border: '1px solid var(--line)',
+                               cursor: 'zoom-in' }}
+                      onClick={e => {
+                        const el = e.target
+                        el.style.maxHeight = el.style.maxHeight === 'none' ? 180 : 'none'
+                        el.style.maxWidth = el.style.maxWidth === 'none' ? '32%' : 'none'
+                        el.style.cursor = el.style.cursor === 'zoom-out' ? 'zoom-in' : 'zoom-out'
+                      }} />)}
+                  <div className="hint" style={{ width: '100%' }}>
+                    🖼 以上为回答依据的原文图片(引用面板可看描述详情;点击图片放大)
+                  </div>
+                </div>}
               {m.data && <div className="msg-actions">
                 <button onClick={() => vote('good')}>👍 有帮助</button>
                 <button onClick={() => vote('bad')}>👎 答得不对</button>
