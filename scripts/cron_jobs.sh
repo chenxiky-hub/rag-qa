@@ -33,4 +33,9 @@ fi
 
 python /app/scripts/consistency_check.py --json > "/app/backups/consistency_$(date +%F).json" || \
   echo "[cron] ⚠ 一致性对账发现偏差"
+
+# 向量 GC:清理旧版本/幽灵向量(对账的自动自愈闭环;护栏:orphan 占比>50% 拒绝并提示走 rebuild)
+# 退出码: 0=干净或清理完成, 1=仍有偏差(missing 漏投递/最终一致残留), 2=护栏拒绝
+python /app/scripts/gc_vectors.py --apply --json > "/app/backups/gc_$(date +%F).json" || \
+  echo "[cron] ⚠ 向量 GC 未完全收敛(详见 backups/gc_*.json;missing 需重投 outbox/rebuild)"
 echo "[cron] 完成"

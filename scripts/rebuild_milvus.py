@@ -103,13 +103,10 @@ def main():
         print("演练模式（--check）：不切换 alias，新 collection 保留供人工核对"); return 0
     if args.switch:
         # alias 原子切换：一瞬间生效，旧 collection 观察期后再删
-        store.milvus.create_alias(collection_name=new_col, alias_name=s.milvus_alias) \
-            if not store.milvus.list_aliases(collection_name=new_col) else None
-        # 若 alias 已存在则改用 alter_alias
         try:
-            store.milvus.alter_alias(collection_name=new_col, alias_name=s.milvus_alias)
+            store.milvus.alter_alias(collection_name=new_col, alias=s.milvus_alias)
         except Exception:
-            store.milvus.create_alias(collection_name=new_col, alias_name=s.milvus_alias)
+            store.milvus.create_alias(collection_name=new_col, alias=s.milvus_alias)
         print(f"alias {s.milvus_alias} 已指向 {new_col}；观察无异常后再删旧 collection")
         return 0
     print("未指定 --switch，alias 未变更"); return 0
