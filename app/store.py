@@ -572,6 +572,9 @@ class MySQLMilvusStore(BaseStore):
                 cur.execute("ALTER TABLE chunk ADD COLUMN image_id VARCHAR(80) DEFAULT ''")
             except Exception:
                 pass
+            # 身份档案:app_user + org_unit(钉钉授权模块,app/identity_store.py)
+            from app.identity_store import ensure_tables_mysql
+            ensure_tables_mysql(self)
             conn.commit()
             cur.close()
         finally:

@@ -17,8 +17,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app.auth import (decode_jwt, dev_user, get_user_by_code,
-                      get_user_departments, sign_jwt, sign_service_jwt)
+from app.auth import sign_jwt, sign_service_jwt, decode_jwt, dev_user
 from app.config import get_settings
 from app.embedding import get_embedder
 from app.generate import generate_answer
@@ -118,14 +117,80 @@ def dingtalk_login(req: DingTalkLoginRequest):
     if s.auth_mode != "dingtalk":
         raise HTTPException(403, "当前非钉钉模式")
     try:
-        info = get_user_by_code(req.code, req.source)
+        from app.identity import DingTalkError, get_dingtalk_client, resolve_user
+        cli = get_dingtalk_client()
+        info = cli.get_user_by_code(req.code, req.source)
         user_id = info["user_id"]
-        depts = get_user_departments(user_id)
+        if not user_id:
+            raise DingTalkError("钉钉未返回 userid")
+        detail = cli.get_user_detail(user_id)
+        # 部门为空的用户(未分配部门):登录放行,但检索不到任何部门文档
+        depts = detail["dept_id_list"]
         # P0：dept 直接存钉钉部门 id；生产应映射为业务部门编码并做 ACL 关联
-        user = UserContext(user_id=user_id, dept=depts, acl=[])
+        try:
+            user = resolve_user(get_store(), user_id,
+                                detail.get("name", ""), depts)
+        except PermissionError as pe:
+            raise HTTPException(403, str(pe))       # 停用用户:明确 403
         return TokenResponse(access_token=sign_jwt(user), user=user)
-    except Exception as e:
+    except HTTPException:
+        raise
+    except DingTalkError as e:
         raise HTTPException(401, f"钉钉登录失败: {e}")
+    except Exception as e:
+        raise HTTPException(402, f"登录处理异常: {e}")
+
+
+# ---------------- 身份治理(钉钉授权模块,admin) ----------------
+
+class UserStatusRequest(BaseModel):
+    status: str                                  # active | disabled
+
+
+def _require_admin(request: Request, token: str) -> UserContext:
+    """管理端点鉴权:须员工 JWT 且 role=admin(service 令牌无权管人)。"""
+    user = current_user(request, token)
+    if user.scope == "service" or user.role != "admin":
+        raise HTTPException(403, "需要管理员身份")
+    return user
+
+
+@router.post("/auth/org-sync")
+def org_sync(request: Request = None, token: str = ""):
+    """组织增量同步:部门树+人员拉库,离职/调岗用户置 disabled(即时拒登)。"""
+    _require_admin(request, token)
+    s = get_settings()
+    if s.auth_mode != "dingtalk":
+        raise HTTPException(403, "当前非钉钉模式,组织同步不可用")
+    from app.identity import sync_org
+    try:
+        result = sync_org(get_store())
+    except Exception as e:
+        raise HTTPException(502, f"组织同步失败: {e}")
+    return result
+
+
+@router.get("/auth/users")
+def auth_users(request: Request = None, token: str = ""):
+    """用户档案列表(治理视图:谁在什么部门/什么状态/最近登录)。"""
+    _require_admin(request, token)
+    from app.identity_store import list_users
+    return {"users": list_users(get_store())}
+
+
+@router.post("/auth/users/{user_id}/status")
+def auth_user_status(user_id: str, req: UserStatusRequest,
+                     request: Request = None, token: str = ""):
+    """手动启停用户:disabled 后该用户下次登录被拒(JWT 有效期内已签发的
+    令牌仍有效——即时生效靠组织同步不重签令牌;鉴权处不做每请求查库,
+    属有意取舍:高频问答不打库,治理靠短 JWT_EXPIRE_HOURS)。"""
+    _require_admin(request, token)
+    if req.status not in ("active", "disabled"):
+        raise HTTPException(422, "status 只能是 active|disabled")
+    from app.identity_store import set_user_status
+    if not set_user_status(get_store(), user_id, req.status):
+        raise HTTPException(404, f"用户 {user_id} 无档案")
+    return {"user_id": user_id, "status": req.status}
 
 
 # ---------------- 中台服务身份（方案 3.12 on-behalf-of） ----------------

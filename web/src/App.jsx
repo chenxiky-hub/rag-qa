@@ -48,6 +48,8 @@ export default function App() {
       <p className="hint">确认后端已启动，且 Vite 的 /api 代理指向它。</p></div>
   }
 
+  const dingtalkMode = mode?.backends?.auth === 'dingtalk'
+
   return (
     <div className="app">
       <FeedbackHost />
@@ -67,10 +69,17 @@ export default function App() {
               {mode.config_issues?.length > 0 && <div className="warn">⚠ {mode.config_issues.length} 项配置告警</div>}
             </> : '读取中…'}
           </div>
-          <label className="dept-label">当前部门（dev 模式）</label>
-          <input value={dept} onChange={e => setDept(e.target.value)} />
-          <button onClick={() => login()}>切换身份</button>
-          {user && <div className="who">{user.user_id}<br /><small>{user.dept.join(', ')} · {user.role}</small></div>}
+          {dingtalkMode
+            ? <div className="who">
+                {user?.user_id || '钉钉登录中…'}<br />
+                <small>{user ? `部门 ${(user.dept || []).join(', ') || '无'} · ${user.role}` : '端内免登/扫码授权'}</small>
+              </div>
+            : <>
+                <label className="dept-label">当前部门（dev 模式）</label>
+                <input value={dept} onChange={e => setDept(e.target.value)} />
+                <button onClick={() => login()}>切换身份</button>
+                {user && <div className="who">{user.user_id}<br /><small>{user.dept.join(', ')} · {user.role}</small></div>}
+              </>}
         </div>
       </aside>
       <main className="content">
