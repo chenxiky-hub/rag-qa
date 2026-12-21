@@ -31,7 +31,7 @@
 - **Rerank 精排**：bge-reranker-v2-m3 交叉编码器（候选收口控 CPU 延迟）+ 上下文真截断（token 预算）；生产实测 prompt tokens -92%（8152→617）、引用从 20 条收敛到 2-3 条精准命中；**Admin 界面直改开关/候选数/预算，即时生效，切换自动预热**
 - **权限隔离**：部门交集 + 文档级 ACL 两维度，在召回候选池阶段过滤（非生成后过滤）
 - **中台服务身份**：`/auth/service/login` 换短时效 service JWT（与主 JWT 分密钥签发），`act_as_*` 声明终端用户权限；请求体自填部门默认 403（on-behalf-of，防越权）
-- **版本治理**：文档更新逻辑新增版本，`current_version` 指针软切换，alias 蓝绿原子切换，旧向量 GC 预留（P2）
+- **版本治理**：文档更新逻辑新增版本，`current_version` 指针软切换，alias 蓝绿原子切换，旧向量 GC 已上线（`scripts/gc_vectors.py`，cron 每日对账后自愈）
 - **可观测**：每问一条 trace，五层归因证据（embed/召回双路/融合/截断/生成），P50/P99 聚合
 - **可评测**：评测集构建器 + Wilson 置信区间三态门禁（PASS/UNDETERMINED/FAIL）
 - **反馈闭环**：点踩 → bad case 池 → 评测集 → 定向优化 → 回归验证
@@ -107,7 +107,7 @@ docs/           # 技术方案 / 部署与运维手册 / 部署快速开始
 - 全链路生产栈真实运行：MySQL 8 + Milvus + BGE-M3 + OpenAI 兼容网关 + 双路召回
 - 17 组回归自测 + 23 组 P0 安全用例全过（权限隔离零泄露 / 越权声明 403 / 双向伪造令牌拒绝 / 双写一致性 / 并发安全）
 - 生产机制实战验证过：alias 蓝绿切换、版本软切换、断线重连；MySQL 重建 Milvus 的 dept 过滤契约已与检索对齐（完整演练：`rebuild_milvus.py --check`）
-- 旧向量 GC 尚未实现（P2）：切版本后旧 chunk 仍在 Milvus，`consistency_check.py` 会按 orphan 报出
+- 旧向量 GC 已实现并接入每日 cron（`scripts/gc_vectors.py`：一致性对账发现 → 按 chunk_id 精确清理三类 orphan——旧版本/幽灵文档/幽灵行，占比>50% 护栏拒绝并提示走全量重建）；`rebuild_milvus.py` 全量重建保留为灾备手段
 
 ## License
 

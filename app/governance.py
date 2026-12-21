@@ -1,8 +1,9 @@
 """治理与观测：全链路 trace 埋点（五层归因）+ 成本计量。
 
 五层归因（方案 5.3）：L1 召回 → L2 重排 → L3 截断 → L4 上下文位置 → L5 生成。
-P0 只做 dense 单路，故 bm25/fuse/rerank 阶段留空占位（P1 补齐），
-但字段结构先定死，保证 P1 升级不改表结构、历史 trace 可解释。
+早期仅 dense 单路，bm25/fuse/rerank 阶段留空占位；P1 双路召回落地后均已埋点
+（recall_sparse/fuse 恒有值，rerank 仅在 RERANK_BACKEND=off 时留空）。
+字段结构先定死，保证升级不改表结构、历史 trace 可解释。
 """
 from __future__ import annotations
 import time

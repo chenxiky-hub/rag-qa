@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     context_token_budget: int = 2000
 
     # ---- Rerank 精排(P1,方案 3.5)----
-    rerank_backend: str = "off"          # off | local
+    rerank_backend: str = "off"          # off | local；默认 off(零依赖快速开始)，生产/联调在 .env 设 RERANK_BACKEND=local(已实测:prompt -92%)
     rerank_model_path: str = "models/bge-reranker-v2-m3"
     rerank_device: str = "cpu"           # cpu | cuda
     rerank_top_n: int = 5                # 精排后送入上下文的条数上限
