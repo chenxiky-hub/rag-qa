@@ -27,6 +27,52 @@ DESCRIBE_PROMPT = (
     "直接输出描述正文,不要客套话,300 字以内。"
 )
 
+# 把关 prompt:先判型再描述。整页渲染的"图"常混入纯文字/表格页,
+# 非图内容入图片通道是零信息增益的检索污染,必须在入库前挡住。
+CLASSIFY_PROMPT = (
+    "判断这张图片的内容类型,只输出一行 JSON,不要输出其他任何文字:\n"
+    '{"type": "diagram"} 图片是架构图/流程图/拓扑图/时序图/示意图(以图形结构表达信息);\n'
+    '{"type": "photo"} 照片/截图(界面截图、含真实图像内容的插图);\n'
+    '{"type": "chart"} 数据图表(柱状图/折线图/饼图);\n'
+    '{"type": "table"} 表格;\n'
+    '{"type": "text"} 以段落文字为主的页面。\n'
+    "若图形结构与文字并存,按占信息量主导的一方判断。"
+)
+
+
+def classify_image(image_bytes: bytes, fmt: str = "png") -> str:
+    """VLM 判型:diagram/photo/chart 入库;table/text 返回空串(调用方跳过)。
+    判型失败(网关抖动)返回 "unknown"——跳过,宁缺勿滥,重新入库可补。"""
+    s = get_settings()
+    if s.image_backend != "vlm-api" or not s.platform_base_url:
+        return "diagram"          # 功能未启用时不过这道闸(旧行为)
+    b64 = base64.b64encode(image_bytes).decode()
+    body = {
+        "model": s.image_vlm_model,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": f"data:image/{fmt};base64,{b64}"}},
+            {"type": "text", "text": CLASSIFY_PROMPT},
+        ]}],
+        "max_tokens": 30,
+        "temperature": 0.0,
+    }
+    url = s.platform_base_url.rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(url, method="POST")
+    req.add_header("Authorization", "Bearer " + s.platform_api_key)
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, json.dumps(body).encode(), timeout=60) as r:
+            d = json.loads(r.read())
+        raw = (d["choices"][0]["message"]["content"] or "").strip()
+        for t in ("diagram", "photo", "chart", "table", "text"):
+            if t in raw.lower():
+                return t
+        return "unknown"
+    except Exception as e:
+        log.warning("image_classify_failed", extra={"reason": str(e)[:160]})
+        return "unknown"
+
 
 def describe_image(image_bytes: bytes, fmt: str = "png") -> str:
     """调网关视觉模型生成描述;失败返回占位文本(不抛异常,不阻塞入库)。"""

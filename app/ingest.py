@@ -198,8 +198,9 @@ def _extract_images_pptx(data: bytes) -> list[tuple[bytes, str]]:
     return out
 
 
-def _render_pdf_pages(data: bytes, only_pages: set[int]) -> list[tuple[bytes, str]]:
-    """pdf 指定页(空文本页)整页渲染成 png——扫描件/图片页的内容兜底。"""
+def _render_pdf_pages(data: bytes, only_pages: dict[int, bool]) -> list[tuple[bytes, str, bool]]:
+    """pdf 指定页整页渲染成 png,附每页的过闸标记(扫描页 False,疑似图形页 True)。
+    空文本页(扫描件/设计导出)的内容兜底。"""
     try:
         import pymupdf as fitz
     except ImportError:
@@ -210,17 +211,22 @@ def _render_pdf_pages(data: bytes, only_pages: set[int]) -> list[tuple[bytes, st
         if i not in only_pages:
             continue
         pix = page.get_pixmap(dpi=110)   # 110dpi 足够 VLM 读大字,控体积
-        out.append((pix.tobytes("png"), "png"))
+        out.append((pix.tobytes("png"), "png", only_pages[i]))
     doc.close()
     return out
 
 
-def _process_images(doc_id: str, images: list[tuple[bytes, str]]) -> list[dict]:
-    """落盘原图 + VLM 描述。返回 [{image_id, fmt, bytes_len, desc}]。
-    阈值/上限/开关由配置控制;describe_image 内部自带失败降级。"""
+def _process_images(doc_id: str,
+                    images: list[tuple[bytes, str, bool]]) -> list[dict]:
+    """落盘原图 + VLM 描述。返回 [{image_id, fmt, bytes_len, desc, image_class}]。
+    阈值/上限/开关由配置控制;describe_image 内部自带失败降级。
+    images 三元组 (bytes, fmt, gated):gated=True 时先过 VLM 判型闸——
+    table/text 型不入检索(整页渲染误判页在此兜底);
+    判型失败(unknown)宁缺勿滥也跳过,重新入库可补。
+    docx/pptx 内嵌图 gated=False 不过闸(本来就是真图,闸会误伤照片/截图)。"""
     import os
     from app.config import get_settings
-    from app.vision import describe_image
+    from app.vision import describe_image, classify_image
     s = get_settings()
     if s.image_backend == "off" or not images:
         return []
@@ -228,18 +234,27 @@ def _process_images(doc_id: str, images: list[tuple[bytes, str]]) -> list[dict]:
     os.makedirs(out_dir, exist_ok=True)
     min_bytes = s.image_min_kb * 1024
     result = []
-    for n, (img, fmt) in enumerate(images, 1):
+    for n, (img, fmt, gated) in enumerate(images, 1):
         if len(img) < min_bytes:
             continue                     # 图标/装饰线,跳过
         if len(result) >= s.image_max_per_doc:
             break                        # 成本护栏
+        image_class = "embedded"
+        if gated:
+            image_class = classify_image(img, fmt)
+            if image_class in ("table", "text", "unknown"):
+                log = __import__("logging").getLogger("rag")
+                log.info("image_skipped_by_classify", extra={
+                    "image_id": f"{doc_id}-img{n}", "class": image_class})
+                continue                 # 非图形内容:不落盘、不入库
         image_id = f"{doc_id}-img{n}"
         path = os.path.join(out_dir, f"{image_id}.{fmt}")
         with open(path, "wb") as f:
             f.write(img)
         desc = describe_image(img, fmt)
         result.append({"image_id": image_id, "fmt": fmt,
-                       "bytes_len": len(img), "desc": desc})
+                       "bytes_len": len(img), "desc": desc,
+                       "image_class": image_class})
         log = __import__("logging").getLogger("rag")
         log.info("image_processed", extra={"image_id": image_id,
                                            "kb": len(img) // 1024})
@@ -247,9 +262,74 @@ def _process_images(doc_id: str, images: list[tuple[bytes, str]]) -> list[dict]:
 
 
 
+def _pdf_pages_needing_render(doc) -> dict[int, bool]:
+    """判定哪些 PDF 页需要整页渲染成图(交给 VLM),及该页是否需过判型闸。
+    返回 {页号: gated}——gated=True 表示这张渲染图入库前必须过 VLM 判型。
+    独立成函数便于单测。
+
+    规则(修复 get_drawings>=4 把表格页/文字页误判为架构图的问题):
+    1. 空文本页 -> 渲染,gated=False(扫描件:文字通道拿不到内容,
+       VLM 描述是唯一信息来源,不设闸);
+    2. 检出表格 -> 不渲染(表格已由 parse_pdf 行文本化入文字通道,
+       再渲染交给 VLM 是零信息增益,纯成本+检索污染);
+    3. 其余页统计"内容型"矢量路径后判定:
+       - 全宽横线/全高竖线(表格框线、页眉分隔线、装饰下划线)不算;
+       - 覆盖 >=90% 页面的大矩形(页面边框)不算;
+       - 剩下的内容型路径 >=3 条(架构图节点框/连接线/曲线) -> 渲染,gated=True
+         (文字与图形并存的页,由 VLM 判型做最终裁决)。
+       极简架构图也有 5+ 条内容路径;纯文字页(哪怕带几条全宽装饰线)为 0。
+    宁可漏渲染混合页,不可错渲染表格/文字页。
+    """
+    import pymupdf as _fitz
+    pages_to_render: dict[int, bool] = {}
+    for pi, pg in enumerate(doc, 1):
+        text = pg.get_text("text") or ""
+        if not text.strip():
+            pages_to_render[pi] = False      # 规则1:扫描页兜底,不过闸
+            continue
+        is_table_page = False
+        try:
+            # 规则2:表格页走文字通道。但 find_tables 会把架构图节点框误检成
+            # "单行表格"(探针实测:4 节点框+连线 -> 1x3,3 格空 2),须加严:
+            # 真表格 = >=2 行且 >=2 列且单元格填充率 >=60%。
+            for t in pg.find_tables().tables:
+                if t.row_count < 2 or t.col_count < 2:
+                    continue
+                cells = t.extract()
+                n_total = t.row_count * t.col_count
+                n_fill = sum(1 for row in cells
+                             for c in row if c and str(c).strip())
+                if n_fill >= 0.6 * n_total:
+                    is_table_page = True
+                    break
+        except Exception:
+            pass                             # 表格检出失败不影响后续判定
+        if is_table_page:
+            continue                         # 规则2:表格页走文字通道
+        content_paths = 0                    # 规则3:内容型矢量路径计数
+        pw, ph = float(pg.rect.width), float(pg.rect.height)
+        for d in pg.get_drawings():
+            r = d.get("rect") or _fitz.Rect()
+            if r.width >= 0.9 * pw and r.height >= 0.9 * ph:
+                continue                     # 页面级大框(边框/底纹)
+            for item in d.get("items", []):
+                if item[0] == "l":
+                    p1, p2 = item[1], item[2]
+                    if abs(p1.y - p2.y) < 1 and abs(p2.x - p1.x) >= 0.85 * pw:
+                        continue             # 全宽横线:表格线/分隔线
+                    if abs(p1.x - p2.x) < 1 and abs(p2.y - p1.y) >= 0.85 * ph:
+                        continue             # 全高竖线:表格列线
+                    content_paths += 1
+                elif item[0] in ("re", "c", "qu"):
+                    content_paths += 1       # 小矩形(节点框)/曲线(流程箭头)
+        if content_paths >= 3:
+            pages_to_render[pi] = True
+    return pages_to_render
+
+
 def _ingest_images_background(doc_id: str, version: int, data: bytes,
                               filename: str, pages, embedder, dept) -> None:
-    """后台线程:抽图→VLM 描述→逐条追加入库。绝不抛出(线程内自兜底)。"""
+    """后台线程:抽图→(过闸)→VLM 描述→逐条追加入库。绝不抛出(线程内自兜底)。"""
     import logging
     import threading
     _log = logging.getLogger("rag")
@@ -260,24 +340,21 @@ def _ingest_images_background(doc_id: str, version: int, data: bytes,
         if s.image_backend == "off":
             return
         if filename.lower().endswith(".docx"):
-            images = _extract_images_docx(data)
+            images = [(img, fmt, False) for img, fmt in _extract_images_docx(data)]
         elif filename.lower().endswith(".pptx"):
-            images = _extract_images_pptx(data)
+            images = [(img, fmt, False) for img, fmt in _extract_images_pptx(data)]
         elif filename.lower().endswith(".pdf"):
-            # 两类页需要渲染成图:①无文字层(扫描/设计页) ②有文字但有大量
-            # 矢量图形(mermaid 架构图/流程图——文字标签会被切成散文本,图形结构丢失)
+            # 两类页需要渲染成图:①无文字层(扫描/设计页) ②有文字但有真正的
+            # 矢量图形结构(架构图/流程图——文字标签会被切成散文本,图形结构丢失)。
+            # 表格页/纯文字页一律走文字通道,不再整页渲染(见 _pdf_pages_needing_render)。
             import pymupdf as _fitz
             _doc = _fitz.open(stream=data, filetype="pdf")
-            pages_to_render = set()
-            for pi, pg in enumerate(_doc, 1):
-                _t = pg.get_text("text") or ""
-                if not _t.strip():
-                    pages_to_render.add(pi)
-                elif len(pg.get_drawings()) >= 4:   # >=4 条矢量路径 = 有图形(极简架构图也有 5)
-                    pages_to_render.add(pi)
+            page_gates = _pdf_pages_needing_render(_doc)
             _doc.close()
-            if pages_to_render:
-                images = _render_pdf_pages(data, pages_to_render)
+            if page_gates:
+                images = _render_pdf_pages(data, page_gates)
+            else:
+                images = []
         else:
             images = []
         if not images:
