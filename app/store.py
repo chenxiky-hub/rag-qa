@@ -889,24 +889,36 @@ class MySQLMilvusStore(BaseStore):
                  "title": r[3], "dept": json.loads(r[4] or "[]")} for r in rows]
 
     def delete_doc(self, doc_id: str):
-        """MySQL 真相源事务删除 + Milvus 派生向量按 doc_id 过滤删除。"""
+        """删除文档:软删先行(消灭可见性窗口) → 事务硬删 → BM25/Milvus 清理。
+
+        可见性窗口治理(P1):检索 ver_clause 每请求由 `WHERE status='active'`
+        现查构建——先把 status 置 'deleted' 并提交,新请求的版本映射立即失去
+        该 doc,Milvus 物理删除的最终一致窗口(标记删除+后台 compaction)不再
+        可观测。软删后任一步失败,文档停留在 deleted 态:同样不可见,残留向量
+        由 scripts/gc_vectors.py 例行清理(自愈,不阻断删除语义——以真相源为准)。
+        """
         with self._mysql_cursor_ctx() as cur:
             cur.execute("SELECT title FROM doc WHERE doc_id=%s", (doc_id,))
             row = cur.fetchone()
             if not row:
                 return None
+            # ① 软删先行+提交:此后任何新请求都查不到该文档
+            cur.execute("UPDATE doc SET status='deleted' "
+                        "WHERE doc_id=%s AND status='active'", (doc_id,))
+        with self._mysql_cursor_ctx() as cur:
             cur.execute("SELECT COUNT(*) FROM chunk WHERE doc_id=%s", (doc_id,))
             n = cur.fetchone()[0]
+            # 先取 chunk_id 再删——删后查永远为空,BM25 会留幽灵词条
+            cur.execute("SELECT chunk_id FROM chunk WHERE doc_id=%s", (doc_id,))
+            del_cids = [r[0] for r in cur.fetchall()]
             cur.execute("DELETE FROM chunk WHERE doc_id=%s", (doc_id,))
             cur.execute("DELETE FROM doc_version WHERE doc_id=%s", (doc_id,))
             cur.execute("DELETE FROM doc WHERE doc_id=%s", (doc_id,))
             self.enqueue(f"{doc_id}:delete", "delete_document", {"doc_id": doc_id})
-            cur.execute("SELECT chunk_id FROM chunk WHERE doc_id=%s", (doc_id,))
-            del_cids = [r[0] for r in cur.fetchall()]
         with self._bm25_lock:
             for cid in del_cids:
                 self._bm25.remove(cid)
-        # 派生索引清理失败不阻断（MySQL 已删，重建时自然消失）；如实记录
+        # 派生索引清理失败不阻断（软删已保证不可见，gc_vectors/重建兜底）；如实记录
         try:
             self.milvus.delete(collection_name=self.collection,
                                filter=f"doc_id == '{doc_id}'")
