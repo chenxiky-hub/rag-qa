@@ -137,5 +137,6 @@ class TraceRecord(BaseModel):
     stages: dict[str, Any] = Field(default_factory=dict)
     answer: str = ""
     feedback: Optional[str] = None
+    comment: str = ""   # 点踩/点赞附言（纠错文本），反馈闭环回读用
     latency_breakdown: dict[str, float] = Field(default_factory=dict)
     cost: dict[str, Any] = Field(default_factory=dict)

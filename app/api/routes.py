@@ -484,7 +484,7 @@ def feedback(body: dict, request: Request = None, token: str = ""):
     if not ok:
         raise HTTPException(404, "trace 不存在")
     log.info("feedback", extra={"trace_id": trace_id, "user_id": user.user_id,
-                                "label": label})
+                                "label": label, "has_comment": bool(body.get("comment"))})
     return {"status": "ok", "trace_id": trace_id, "feedback": label}
 
 

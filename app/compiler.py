@@ -6,8 +6,9 @@
 - 与引用快照同源：编译产物记 compile_ver + 源 chunk 血缘，可随版本失效
 
 使用方式（两条路）：
-1. 入库时自动编译：COMPILE_WIKI=true 环境变量（推荐，P3 验证期手动触发）
-2. 显式触发：python scripts/compile_wiki.py --doc <doc_id>
+1. 显式触发：python scripts/compile_wiki.py --doc <doc_id>（当前唯一入口）
+2. 尚未接通「入库时自动编译」：compiler.py 无 COMPILE_WIKI 开关、ingest.py 不调用本模块——
+   配置该环境变量不会有任何效果（勿按旧文档配置）
 """
 from __future__ import annotations
 

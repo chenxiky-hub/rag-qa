@@ -108,11 +108,11 @@ class MemoryStore(BaseStore):
             status TEXT, retry_count INT, created_at TEXT);
         CREATE TABLE IF NOT EXISTS qa_trace (
             trace_id TEXT PRIMARY KEY, user_id TEXT, dept TEXT, query TEXT,
-            ts TEXT, stages TEXT, answer TEXT, feedback TEXT,
+            ts TEXT, stages TEXT, answer TEXT, feedback TEXT, comment TEXT DEFAULT '',
             latency_breakdown TEXT, cost TEXT);
         CREATE TABLE IF NOT EXISTS qa_trace_archive (
             trace_id TEXT PRIMARY KEY, user_id TEXT, dept TEXT, query TEXT,
-            ts TEXT, stages TEXT, answer TEXT, feedback TEXT,
+            ts TEXT, stages TEXT, answer TEXT, feedback TEXT, comment TEXT DEFAULT '',
             latency_breakdown TEXT, cost TEXT, archived_at TEXT);
         CREATE INDEX IF NOT EXISTS idx_qa_trace_ts ON qa_trace(ts);
         CREATE INDEX IF NOT EXISTS idx_qa_trace_fb ON qa_trace(feedback);
@@ -126,6 +126,13 @@ class MemoryStore(BaseStore):
             c.commit()
         except Exception:
             pass
+        # 反馈闭环:存量库 qa_trace/qa_trace_archive 幂等补 comment 列(点踩纠错文本)
+        for tbl in ("qa_trace", "qa_trace_archive"):
+            try:
+                c.execute(f"ALTER TABLE {tbl} ADD COLUMN comment TEXT DEFAULT ''")
+                c.commit()
+            except Exception:
+                pass
         # 启动时把 sqlite 里的 chunk 元信息载入内存索引映射（向量不持久化，简化骨架）
         for row in c.execute("SELECT chunk_id, doc_id, version, dept, text, page, section, image_id FROM chunk"):
             self._meta[row["chunk_id"]] = dict(row)
@@ -294,10 +301,12 @@ class MemoryStore(BaseStore):
     def save_trace(self, trace):
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO qa_trace VALUES (?,?,?,?,?,?,?,?,?,?)", (
+                "INSERT OR REPLACE INTO qa_trace "
+                "(trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,"
+                "latency_breakdown,cost) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (
                     trace.trace_id, trace.user_id, json.dumps(trace.dept, ensure_ascii=False),
                     trace.query, trace.ts.isoformat(), json.dumps(trace.stages, ensure_ascii=False),
-                    trace.answer, trace.feedback,
+                    trace.answer, trace.feedback, trace.comment,
                     json.dumps(trace.latency_breakdown), json.dumps(trace.cost)))
             self._conn.commit()
 
@@ -311,6 +320,7 @@ class MemoryStore(BaseStore):
             dept=json.loads(row["dept"]), query=row["query"],
             ts=datetime.fromisoformat(row["ts"]), stages=json.loads(row["stages"]),
             answer=row["answer"], feedback=row["feedback"],
+            comment=row["comment"] or "",
             latency_breakdown=json.loads(row["latency_breakdown"] or "{}"),
             cost=json.loads(row["cost"] or "{}"),
         )
@@ -372,19 +382,26 @@ class MemoryStore(BaseStore):
 
     def set_feedback(self, trace_id, feedback, comment=""):
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE qa_trace SET feedback=? WHERE trace_id=?", (feedback, trace_id))
+            # comment 只在传入非空时覆盖，避免点赞/重复点踩把已有纠错文本冲掉
+            if comment:
+                cur = self._conn.execute(
+                    "UPDATE qa_trace SET feedback=?, comment=? WHERE trace_id=?",
+                    (feedback, comment, trace_id))
+            else:
+                cur = self._conn.execute(
+                    "UPDATE qa_trace SET feedback=? WHERE trace_id=?", (feedback, trace_id))
             self._conn.commit()
             return cur.rowcount > 0
 
     def list_bad_cases(self, limit=100):
         rows = self._conn.execute(
-            "SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,cost "
+            "SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,cost "
             "FROM qa_trace WHERE feedback IN ('bad','wrong','irrelevant') "
             "ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
         return [{"trace_id": r["trace_id"], "user_id": r["user_id"],
                  "dept": json.loads(r["dept"] or "[]"), "query": r["query"],
                  "ts": r["ts"], "answer": r["answer"], "feedback": r["feedback"],
+                 "comment": r["comment"] or "",
                  "stages": json.loads(r["stages"] or "{}"),
                  "cost": json.loads(r["cost"] or "{}")} for r in rows]
 
@@ -416,9 +433,9 @@ class MemoryStore(BaseStore):
         with self._lock:
             cur = self._conn.execute(
                 """INSERT OR IGNORE INTO qa_trace_archive
-                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,
                     latency_breakdown,cost,archived_at)
-                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,
                           latency_breakdown,cost, ?
                    FROM qa_trace WHERE ts < ?""",
                 (datetime.now().isoformat(), cutoff))
@@ -557,7 +574,7 @@ class MySQLMilvusStore(BaseStore):
             cur.execute("""CREATE TABLE IF NOT EXISTS qa_trace_archive (
                 trace_id VARCHAR(64) PRIMARY KEY, user_id VARCHAR(64), dept TEXT,
                 query MEDIUMTEXT, ts DATETIME, stages JSON, answer MEDIUMTEXT,
-                feedback VARCHAR(16), latency_breakdown JSON, cost JSON,
+                feedback VARCHAR(16), comment TEXT, latency_breakdown JSON, cost JSON,
                 archived_at DATETIME DEFAULT CURRENT_TIMESTAMP)""")
             try:
                 cur.execute("ALTER TABLE qa_trace ADD INDEX idx_qa_trace_ts (ts)")
@@ -565,6 +582,11 @@ class MySQLMilvusStore(BaseStore):
                 pass   # 1061 已存在
             try:
                 cur.execute("ALTER TABLE qa_trace ADD INDEX idx_qa_trace_fb (feedback)")
+            except Exception:
+                pass
+            # 反馈闭环:存量 qa_trace 幂等补 comment 列(点踩纠错文本;1060 已存在则吞掉)
+            try:
+                cur.execute("ALTER TABLE qa_trace ADD COLUMN comment TEXT")
             except Exception:
                 pass
             # P2 图片双通道:存量 chunk 表幂等补 image_id 列(1060 已存在则吞掉)
@@ -853,13 +875,13 @@ class MySQLMilvusStore(BaseStore):
     def save_trace(self, trace):
         with self._mysql_cursor_ctx() as cur:
             cur.execute("""INSERT INTO qa_trace
-                (trace_id,user_id,dept,query,ts,stages,answer,feedback,latency_breakdown,cost)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                (trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,latency_breakdown,cost)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 ON DUPLICATE KEY UPDATE stages=VALUES(stages),answer=VALUES(answer),
                     feedback=VALUES(feedback),cost=VALUES(cost)""", (
                 trace.trace_id, trace.user_id, json.dumps(trace.dept, ensure_ascii=False),
                 trace.query, trace.ts, json.dumps(trace.stages, ensure_ascii=False),
-                trace.answer, trace.feedback,
+                trace.answer, trace.feedback, trace.comment,
                 json.dumps(trace.latency_breakdown), json.dumps(trace.cost)))
     
     def get_trace(self, trace_id):
@@ -873,7 +895,7 @@ class MySQLMilvusStore(BaseStore):
         return TraceRecord(
             trace_id=d["trace_id"], user_id=d["user_id"], dept=json.loads(d["dept"]),
             query=d["query"], ts=d["ts"], stages=json.loads(d["stages"]),
-            answer=d["answer"], feedback=d["feedback"],
+            answer=d["answer"], feedback=d["feedback"], comment=d.get("comment") or "",
             latency_breakdown=json.loads(d["latency_breakdown"] or "{}"),
             cost=json.loads(d["cost"] or "{}"))
 
@@ -946,20 +968,26 @@ class MySQLMilvusStore(BaseStore):
 
     def set_feedback(self, trace_id, feedback, comment=""):
         with self._mysql_cursor_ctx() as cur:
-            cur.execute("UPDATE qa_trace SET feedback=%s WHERE trace_id=%s",
-                        (feedback, trace_id))
+            # comment 只在传入非空时覆盖，避免点赞/重复点踩把已有纠错文本冲掉
+            if comment:
+                cur.execute("UPDATE qa_trace SET feedback=%s, comment=%s WHERE trace_id=%s",
+                            (feedback, comment, trace_id))
+            else:
+                cur.execute("UPDATE qa_trace SET feedback=%s WHERE trace_id=%s",
+                            (feedback, trace_id))
             affected = cur.rowcount
         return affected > 0
 
     def list_bad_cases(self, limit=100):
         with self._mysql_cursor_ctx() as cur:
-            cur.execute("""SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,cost
+            cur.execute("""SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,cost
                 FROM qa_trace WHERE feedback IN ('bad','wrong','irrelevant')
                 ORDER BY ts DESC LIMIT %s""", (limit,))
             rows = cur.fetchall()
         return [{"trace_id": r[0], "user_id": r[1], "dept": json.loads(r[2] or "[]"),
                  "query": r[3], "ts": str(r[4]), "stages": json.loads(r[5] or "{}"),
-                 "answer": r[6], "feedback": r[7], "cost": json.loads(r[8] or "{}")}
+                 "answer": r[6], "feedback": r[7], "comment": r[8] or "",
+                 "cost": json.loads(r[9] or "{}")}
                 for r in rows]
 
     def metrics_aggregate(self) -> dict:
@@ -1033,9 +1061,9 @@ class MySQLMilvusStore(BaseStore):
         with self._mysql_cursor_ctx() as cur:
             cur.execute(
                 """INSERT IGNORE INTO qa_trace_archive
-                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                   (trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,
                     latency_breakdown,cost)
-                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,
+                   SELECT trace_id,user_id,dept,query,ts,stages,answer,feedback,comment,
                           latency_breakdown,cost
                    FROM qa_trace WHERE ts < DATE_SUB(NOW(), INTERVAL %s DAY)""", (days,))
             cur.execute("DELETE FROM qa_trace WHERE ts < DATE_SUB(NOW(), INTERVAL %s DAY)",

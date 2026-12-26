@@ -77,6 +77,7 @@ MYSQL_DDL = [
         stages          JSON,                       -- 全链路各阶段证据（五层归因）
         answer          TEXT,
         feedback        VARCHAR(20),
+        comment         TEXT,                       -- 点踩/点赞附言（纠错文本，反馈闭环）
         latency_breakdown JSON,
         cost            JSON
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4

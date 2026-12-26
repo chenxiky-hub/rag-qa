@@ -87,6 +87,10 @@ export default function Chat() {
   const [trace, setTrace] = useState(null)
   const [panel, setPanel] = useState('cites')  // cites | trace | search
   const [searchHits, setSearchHits] = useState([])
+  const [voted, setVoted] = useState({})        // trace_id -> label，防重复反馈
+  const [replayView, setReplayView] = useState(null)  // {trace_id, stages} 归因回放展示的 trace
+  const [commentFor, setCommentFor] = useState(null)  // 正在填写点踩原因的 trace_id
+  const [commentText, setCommentText] = useState('')
 
   async function send() {
     const q = query.trim()
@@ -105,17 +109,30 @@ export default function Chat() {
     } finally { setBusy(false) }
   }
 
-  async function vote(label) {
-    if (!trace) return
-    try { await sendFeedback(trace.trace_id, label); toast(label === 'good' ? '已记录反馈，感谢！' : '已记录，将进入 bad case 池用于改进', 'success') }
-    catch (e) { toast('反馈失败：' + e.message, 'error') }
+  async function vote(traceId, label, comment = '') {
+    if (!traceId) return
+    // 防重复：同一 trace 只记一次标签；带 comment 的补充说明不受限
+    if (voted[traceId] && !comment) {
+      if (commentFor === traceId) { setCommentFor(null); setCommentText('') }
+      return
+    }
+    try {
+      await sendFeedback(traceId, label, comment)
+      setVoted(m => ({ ...m, [traceId]: label }))
+      if (commentFor === traceId) { setCommentFor(null); setCommentText('') }
+      toast(comment ? '已记录纠错说明，感谢！'
+        : (label === 'good' ? '已记录反馈，感谢！' : '已记录，将进入 bad case 池用于改进'))
+    } catch (e) { toast('反馈失败：' + e.message, 'error') }
   }
 
-  async function replay() {
-    if (!trace) return
+  async function replay(traceId) {
+    // 修复：回放原来只认最新 trace——多轮对话里点历史消息的回放会拉错记录。
+    // 回放结果存 replayView（带 trace_id），归因面板优先展示它，历史/最新都不会错位。
+    if (!traceId) return
     try {
-      const r = await getTrace(trace.trace_id)
-      setPanel('trace'); setTrace({ ...trace, replay: r })
+      const r = await getTrace(traceId)
+      setReplayView({ trace_id: traceId, stages: r.stages || {} })
+      setPanel('trace')
     } catch (e) { toast('回放失败：' + e.message, 'error') }
   }
 
@@ -183,11 +200,24 @@ export default function Chat() {
                   </div>
                 </div>}
               {m.data && <div className="msg-actions">
-                <button onClick={() => vote('good')}>👍 有帮助</button>
-                <button onClick={() => vote('bad')}>👎 答得不对</button>
-                <button onClick={replay}>🔍 归因回放</button>
+                <button onClick={() => vote(m.data.trace_id, 'good')}
+                  disabled={voted[m.data.trace_id] === 'good'}>
+                  {voted[m.data.trace_id] === 'good' ? '✓ 已赞' : '👍 有帮助'}</button>
+                <button onClick={() => { vote(m.data.trace_id, 'bad'); setCommentFor(m.data.trace_id); setCommentText('') }}
+                  disabled={voted[m.data.trace_id] === 'bad'}>
+                  {voted[m.data.trace_id] === 'bad' ? '✓ 已点踩' : '👎 答得不对'}</button>
+                <button onClick={() => replay(m.data.trace_id)}>🔍 归因回放</button>
                 <span className="meta-inline">trace {m.data.trace_id} · {m.data.cost.total_tokens} tokens
                   · ¥{m.data.cost.estimated_cost_cny} · {(m.data.latency_ms.total / 1000).toFixed(2)}s</span>
+                {commentFor === m.data.trace_id &&
+                  <span style={{ display: 'flex', gap: 6, width: '100%' }}>
+                    <input className="inp" style={{ flex: 1 }} value={commentText}
+                      onChange={e => setCommentText(e.target.value)}
+                      onKeyDown={e => e.key === 'Enter' && vote(m.data.trace_id, 'bad', commentText.trim())}
+                      placeholder="一句话说明哪里不对（可选，Enter 提交）" autoFocus />
+                    <button className="ghost" onClick={() => vote(m.data.trace_id, 'bad', commentText.trim())}>提交</button>
+                    <button className="ghost" onClick={() => { setCommentFor(null); setCommentText('') }}>跳过</button>
+                  </span>}
               </div>}
             </div>
           ))}
@@ -230,22 +260,24 @@ export default function Chat() {
             </div>)}
         </div>}
         {panel === 'trace' && <div className="panel-body">
-          {!trace ? <p className="hint">暂无问答记录。</p> : <>
-            <div className="kv"><b>trace_id</b><code>{trace.trace_id}</code></div>
-            <div className="kv"><b>阶段耗时</b>
-              {Object.entries(trace.latency_ms || {}).map(([k, v]) => <div key={k}>{k} <span>{v}ms</span></div>)}
-            </div>
-            <div className="kv"><b>成本</b><div>{trace.cost.total_tokens} tokens · ¥{trace.cost.estimated_cost_cny} · {trace.cost.model}</div></div>
-            {trace.replay && <div className="kv"><b>五层归因证据</b>
+          {!trace && !replayView ? <p className="hint">暂无问答记录。</p> : <>
+            <div className="kv"><b>trace_id</b><code>{replayView?.trace_id || trace?.trace_id}</code></div>
+            {trace && !replayView && <>
+              <div className="kv"><b>阶段耗时</b>
+                {Object.entries(trace.latency_ms || {}).map(([k, v]) => <div key={k}>{k} <span>{v}ms</span></div>)}
+              </div>
+              <div className="kv"><b>成本</b><div>{trace.cost.total_tokens} tokens · ¥{trace.cost.estimated_cost_cny} · {trace.cost.model}</div></div>
+            </>}
+            {replayView && <div className="kv"><b>五层归因证据{replayView.trace_id !== trace?.trace_id ? '（历史消息回放）' : ''}</b>
               <div className="funnel">
                 {LAYER_META.map(meta => {
-                  const ev = trace.replay.stages?.[meta.key]
+                  const ev = replayView.stages?.[meta.key]
                   if (!ev) return null
                   return <FunnelStage key={meta.key} meta={meta} ev={ev} />
                 })}
               </div>
             </div>}
-            {!trace.replay && <button className="ghost wide" onClick={replay}>加载完整 trace 证据</button>}
+            {!replayView && <button className="ghost wide" onClick={() => trace && replay(trace.trace_id)}>加载完整 trace 证据</button>}
           </>}
         </div>}
         {panel === 'search' && <div className="panel-body">

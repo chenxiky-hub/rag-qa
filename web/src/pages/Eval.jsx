@@ -125,10 +125,11 @@ export default function Eval() {
         <p className="hint">用户点踩自动回流；人工确认后进评测集，驱动定向改动，上线后再用观测验证——同一个循环的两个齿轮。</p>
         {bad.length === 0 ? <p className="hint">暂无 bad case。</p> :
           <table className="tbl">
-            <thead><tr><th>时间</th><th>问题</th><th>用户</th><th>标签</th><th>操作</th></tr></thead>
+            <thead><tr><th>时间</th><th>问题</th><th>用户</th><th>标签</th><th>说明</th><th>操作</th></tr></thead>
             <tbody>{bad.map(c => <tr key={c.trace_id}>
               <td>{c.ts?.slice(0, 19)}</td><td>{c.query}</td><td>{c.user_id}</td>
               <td>{c.feedback}</td>
+              <td>{c.comment || '—'}</td>
               <td><button className="link" onClick={() => openCase(c)}>查看证据</button></td>
             </tr>)}</tbody>
           </table>}
