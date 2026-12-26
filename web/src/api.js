@@ -25,7 +25,7 @@ function loadDingTalkSdk() {
 export const isDingTalkEnv = () =>
   typeof navigator !== 'undefined' && /DingTalk/i.test(navigator.userAgent)
 
-async function dingtalkInAppLogin() {
+export async function dingtalkInAppLogin() {
   const dd = await loadDingTalkSdk()
   if (!dd?.requestAuthCode) throw new Error('钉钉 JSAPI 加载失败')
   const corpId = new URLSearchParams(location.search).get('corpId') || ''
@@ -61,6 +61,33 @@ async function devLogin(dept = ['dept_tech']) {
   return data
 }
 
+// ---- 登录原语（Login 页与自动登录共用）----
+export async function probeAuth() {
+  // 探后端鉴权模式 + 演示通道状态（Login 页据此渲染三种形态）
+  try {
+    const h = await fetch(`${BASE}/health`).then(r => r.json())
+    return { mode: h?.auth || 'dev', demoAllowed: !!(h?.demo_login?.allowed) }
+  } catch { return { mode: 'dev', demoAllowed: false } }
+}
+
+export async function loginDev(dept = ['dept_tech']) {
+  const res = await fetch(`${BASE}/auth/dev/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dept })
+  })
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.detail || '登录失败')
+  setToken(data.access_token)
+  return data
+}
+
+export async function gotoDingTalkAuthorize() {
+  const { url } = await fetch(`${BASE}/auth/dingtalk/url`).then(r => r.json())
+  if (!url) throw new Error('后端未配置钉钉授权页参数')
+  location.href = url                    // 跳官方授权页，回来带 authCode
+  return new Promise(() => {})           // 页面即将跳转，挂起等待
+}
+
 /**
  * 登录统一入口,按环境分流:
  * - 钉钉端内:jsapi 免登拿 code → /auth/dingtalk/login
@@ -77,22 +104,18 @@ export async function ensureLogin(dept = ['dept_tech']) {
     return loginByCode(authCode, 'browser')
   }
   // 2) 探后端鉴权模式
-  let authMode = 'dev'
-  try {
-    const h = await fetch(`${BASE}/health`).then((r) => r.json())
-    authMode = h?.auth || 'dev'
-  } catch { /* 探测失败按 dev 走,后续请求报错可见 */ }
+  const { mode: authMode, demoAllowed } = await probeAuth()
   // 3) 分流
   if (authMode === 'dingtalk') {
     if (isDingTalkEnv()) return dingtalkInAppLogin()
-    const health = await fetch(`${BASE}/auth/dingtalk/url`).then((r) => r.json())
-    if (health?.url) {
-      location.href = health.url          // 跳官方授权页,回来带 authCode
-      return new Promise(() => {})        // 页面即将跳转,挂起等待
+    // 演示通道：后端开了 ALLOW_DEMO_LOGIN 且 URL 显式带 ?demo=1（不默认展示，
+    // 演示者分享带参链接即可进入固定演示账号；正常用户看不到任何假登录入口）
+    if (demoAllowed && q.get('demo') === '1') {
+      return loginDev(['dept_tech'])
     }
-    throw new Error('后端未配置钉钉授权页参数')
+    return gotoDingTalkAuthorize()
   }
-  return devLogin(dept)
+  return loginDev(dept)
 }
 
 async function request(path, opts = {}) {

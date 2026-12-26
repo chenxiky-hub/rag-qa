@@ -112,6 +112,60 @@ button { cursor: pointer; }
 .msg-actions button:hover { border-color: var(--brand); color: var(--brand); }
 .meta-inline { font-size: 11px; color: var(--muted); margin-left: 6px; }
 .msg-ts { margin-left: 8px; font-size: 10px; color: var(--muted); font-weight: normal; }
+
+/* 登录页：全屏浅灰底 + 居中卡片（企业软件惯例）+ 轻科技感点缀 */
+.login-page { min-height: 100vh; display: flex; flex-direction: column;
+              background: linear-gradient(180deg, #f7f9fc 0%, #eef2f8 100%);
+              position: relative; overflow: hidden; }
+/* 科技感点缀：顶部品牌色极光晕（低透明度，不抢卡片主体） */
+.login-page::before { content: ""; position: absolute; top: -220px; left: 50%;
+                      transform: translateX(-50%); width: 1100px; height: 460px;
+                      background: radial-gradient(closest-side, rgba(37,99,235,.16),
+                                 rgba(37,99,235,0) 72%); pointer-events: none; }
+.login-wrap { flex: 1; display: flex; flex-direction: column; align-items: center;
+              padding: 34px 24px 20px; position: relative; z-index: 1; }
+.login-brandbar { width: 100%; display: flex; align-items: center; gap: 11px;
+                  margin-bottom: 8vh; }
+.login-brandbar .logo { width: 38px; height: 38px; border-radius: 10px;
+                        background: linear-gradient(135deg, #2563eb, #4f8bfb);
+                        color: #fff; font-size: 20px; font-weight: 700; display: inline-flex;
+                        align-items: center; justify-content: center;
+                        box-shadow: 0 4px 14px rgba(37,99,235,.35); }
+.login-brandbar b { font-size: 15px; display: block; color: #1f2733; }
+.login-brandbar small { font-size: 11px; color: #8b95a5; }
+.login-cardbox { width: 430px; max-width: 100%; border: 1px solid #e3e9f3;
+                 border-radius: 16px; padding: 30px 34px 26px;
+                 background: rgba(255,255,255,.86); backdrop-filter: blur(10px);
+                 box-shadow: 0 6px 32px rgba(15,23,42,.07), 0 1px 4px rgba(15,23,42,.04);
+                 border-top: 2px solid transparent;
+                 background-clip: padding-box; }
+.login-cardbox h2 { font-size: 21px; color: #0f172a; margin: 0 0 4px; }
+.login-sub { font-size: 13px; color: #8b95a5; margin: 0 0 16px; }
+.login-tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+.login-tabs button { flex: 1; height: 40px; border: 1.5px solid #e5eaf1;
+                     background: #fff; border-radius: 10px; font-size: 13px; color: #5b6675;
+                     cursor: pointer; display: inline-flex; align-items: center;
+                     justify-content: center; gap: 7px; transition: all .12s; }
+.login-tabs button:hover { border-color: #a5c4f7; color: #2563eb; }
+.login-tabs button.on { border-color: #2563eb; color: #2563eb; font-weight: 600;
+                        background: #eff5ff; }
+.login-body { min-height: 170px; }
+.tab-ico { font-size: 11px; }
+.login-btn { width: 100%; height: 42px; font-size: 14px; margin-top: 2px; }
+.login-btn.dd { display: inline-flex; align-items: center; justify-content: center; gap: 9px; }
+.dd-logo { width: 21px; height: 21px; border-radius: 6px; background: #0089ff; color: #fff;
+           font-size: 12px; display: inline-flex; align-items: center; justify-content: center; }
+.login-tabs .dd-logo { width: 19px; height: 19px; font-size: 11px; }
+.dept-cards { display: flex; gap: 10px; margin-bottom: 14px; }
+.dept-card { flex: 1; border: 1.5px solid #e5eaf1; background: #fff; border-radius: 10px;
+             padding: 12px 8px; cursor: pointer; text-align: center; transition: all .12s; }
+.dept-card b { display: block; font-size: 13px; color: #1f2733; margin-bottom: 4px; }
+.dept-card span { font-size: 10.5px; color: #8b95a5; line-height: 1.4; display: block; }
+.dept-card:hover { border-color: #a5c4f7; }
+.dept-card.on { border-color: #2563eb; background: #eff5ff; }
+.dept-card.on b { color: #2563eb; }
+.login-foot { margin-top: auto; padding-top: 6vh; font-size: 11px; color: #b3bcc9;
+              position: relative; z-index: 1; }
 .composer { padding: 14px 28px 22px; border-top: 1px solid var(--line); background: #fff; }
 .composer textarea { width: 100%; border: 1px solid var(--line); border-radius: 9px; padding: 11px;
                      resize: none; font-size: 14px; }
@@ -183,12 +237,15 @@ button.link { background: none; border: none; color: var(--brand); font-size: 12
 /* 主按钮（全局组件类）：实心品牌蓝、34px 标准控件高（与 .head-actions 一致）。
    此前 Developers 调试台直接写 className="primary" 但该类只在 .head-actions
    作用域存在，按钮回落到浏览器默认样式——提升为正式组件类杜绝再犯。 */
-button.primary { height: 34px; padding: 0 18px; border: 1px solid var(--brand);
-                 border-radius: 8px; background: var(--brand); color: #fff;
+button.primary { height: 34px; padding: 0 18px; border: none;
+                 border-radius: 8px;
+                 background: linear-gradient(135deg, #2563eb, #4f8bfb);
+                 color: #fff;
                  font-size: 13px; font-weight: 600; cursor: pointer;
                  display: inline-flex; align-items: center; justify-content: center;
-                 white-space: nowrap; }
-button.primary:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+                 white-space: nowrap; box-shadow: 0 4px 14px rgba(37,99,235,.28); }
+button.primary:hover:not(:disabled) { background: linear-gradient(135deg, #1d56d8, #3d7df2);
+                                      box-shadow: 0 6px 18px rgba(37,99,235,.34); }
 button.primary:disabled { opacity: .5; cursor: not-allowed; }
 
 /* 调试台控件行：输入/下拉/按钮同高一行（表单行内控件共享一个高度规格） */
