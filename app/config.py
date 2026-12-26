@@ -83,6 +83,9 @@ class Settings(BaseSettings):
     dev_user_id: str = "dev_user_001"
     dev_dept: str = "dept_tech"
     dev_role: str = "admin"
+    # 钉钉模式下的演示通道开关：true 时登录页保留「演示账号」入口（固定演示身份，
+    # 每次使用落审计日志）。生产默认 false——后门可见、留痕、可随时焊死。
+    allow_demo_login: bool = False
 
     # ---- 中台服务身份（方案 3.12 on-behalf-of）----
     # 与企业 AI 中台共享的密钥（HS256 对称签名：中台用同一密钥签 service JWT）。

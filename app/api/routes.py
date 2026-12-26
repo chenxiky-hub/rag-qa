@@ -68,6 +68,8 @@ def health():
         "version": "1.0.0",
         "backends": {"storage": s.storage_backend, "embed": s.embed_backend,
                      "llm": s.llm_backend, "auth": s.auth_mode},
+        "demo_login": {"allowed": s.allow_demo_login,
+                       "user_id": s.dev_user_id if s.allow_demo_login else None},
         "embed_dim": get_embedder().dim,
         "config_issues": issues,
         "limiter": {"chat": get_limiter().stats(), "search": get_search_limiter().stats()},
@@ -92,7 +94,13 @@ def metrics(request: Request = None, token: str = ""):
 def dev_login(req: DevLoginRequest):
     s = get_settings()
     if s.auth_mode != "dev":
-        raise HTTPException(403, "当前非 dev 模式，禁止假用户登录")
+        # 钉钉模式下的显式演示通道：ALLOW_DEMO_LOGIN=true 才放行（生产默认 false）。
+        # 每次放行落审计日志（谁、什么身份、何时用演示入口），开关在 Admin 体检面板可见。
+        if not s.allow_demo_login:
+            raise HTTPException(403, "当前非 dev 模式，禁止假用户登录")
+        if req.user_id and req.user_id != s.dev_user_id:
+            raise HTTPException(403, "演示通道仅限固定演示账号（不允许自选身份）")
+        log.info("demo_login_used", extra={"demo_user": s.dev_user_id})
     user = dev_user(req.user_id, req.dept)
     return TokenResponse(access_token=sign_jwt(user), user=user)
 
@@ -606,6 +614,8 @@ class ConfigUpdate(BaseModel):
     # JWT_SECRET 与钉钉三凭证只经专用端点写入(见 /admin/security/*)，不走本白名单：
     # 这四个是身份层钥匙，误改会让全员登不上/鉴权错乱，必须走带验证的引导流程。
     jwt_secret: Optional[str] = Field(default=None, min_length=24, max_length=200)
+    # 演示通道开关（开源/演示场景：钉钉模式下保留演示账号入口，固定身份+审计留痕）
+    allow_demo_login: Optional[bool] = None
 
 
 def _upsert_env(updates: dict) -> None:
@@ -614,6 +624,8 @@ def _upsert_env(updates: dict) -> None:
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     for key, val in updates.items():
         sv = str(val).strip()
+        if isinstance(val, bool):
+            sv = "true" if val else "false"   # bool 写 .env 用小写（pyd-settings 解析约定）
         if key == "service_shared_secret":
             if not sv or any(ch.isspace() for ch in sv):
                 raise HTTPException(400, "SERVICE_SHARED_SECRET 必须是非空且不含空白的强随机值")
@@ -713,6 +725,7 @@ def security_status(request: Request = None, token: str = ""):
         "service_shared_secret_set": bool(s.service_shared_secret),
         "passthrough_open": s.allow_search_dept_passthrough,
         "strict_production": s.strict_production,
+        "demo_login_open": s.auth_mode == "dingtalk" and s.allow_demo_login,
         "issues": issues,
     }
 

@@ -173,6 +173,13 @@ export default function Admin({ mode }) {
                 <tr><td>强校验</td>
                   <td className={sec.strict_production ? 'ok' : 'warn'}>
                     {sec.strict_production ? '✓ STRICT_PRODUCTION=true' : '未开启(启动不拦截告警)'}</td></tr>
+                <tr><td>演示通道</td>
+                  <td className={sec.demo_login_open ? 'warn' : 'ok'}>
+                    {sec.demo_login_open
+                      ? `开（钉钉模式下 ?demo=1 可进固定演示账号 ${'—— 演示完请关闭'}）`
+                      : (sec.auth_mode === 'dingtalk'
+                        ? '关闭（开源用户跑 dev 模式无需关心）'
+                        : 'dev 模式本身即演示形态')}</td></tr>
               </tbody>
             </table>
             {sec.auth_mode === 'dev' && <>
@@ -191,6 +198,20 @@ export default function Admin({ mode }) {
               <button className="primary" disabled={switching}
                 onClick={doSwitchAuth}>② 切换到钉钉登录（单向）</button>
             </>}
+            {sec.auth_mode === 'dingtalk' &&
+              <div style={{ marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' }}>
+                <button className="ghost" disabled={switching}
+                  onClick={async () => {
+                    setSwitching(true)
+                    try {
+                      const r = await setConfig({ allow_demo_login: !sec.demo_login_open })
+                      toast(`演示通道已${r.updated?.includes('allow_demo_login') ? (sec.demo_login_open ? '关闭' : '开启') : '…'}（每次演示登录都有审计日志）`, 'ok')
+                      await loadSecurity()
+                    } catch (e) { toast('操作失败：' + e.message, 'bad') }
+                    finally { setSwitching(false) }
+                  }}>{sec.demo_login_open ? '关闭演示通道' : '开启演示通道（开源/演示场景）'}</button>
+                <span className="hint">开启后链接带 ?demo=1 可进固定演示账号；正常用户入口不变</span>
+              </div>}
             {sec.issues?.length > 0 &&
               <ul className="issues" style={{ marginTop: 8 }}>
                 {sec.issues.map((i, n) => <li key={n}>{i}</li>)}</ul>}
