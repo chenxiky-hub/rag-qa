@@ -112,13 +112,18 @@ async function request(path, opts = {}) {
 }
 
 export const health = () => request('/health')
-export const chat = (query, traceId) => request('/chat', {
-  method: 'POST', body: JSON.stringify({ query, ...(traceId ? { trace_id: traceId } : {}) })
+export const chat = (query, traceId, sessionId) => request('/chat', {
+  method: 'POST', body: JSON.stringify({
+    query, ...(traceId ? { trace_id: traceId } : {}), ...(sessionId ? { session_id: sessionId } : {})
+  })
 })
 export const search = (query, topK, dept) => request('/search', {
   method: 'POST', body: JSON.stringify({ query, top_k: topK || 10, dept: dept || [] })
 })
 export const getTrace = (id) => request(`/trace/${id}`)
+export const listSessions = (q = '', page = 1, pageSize = 10) =>
+  request(`/sessions?q=${encodeURIComponent(q)}&page=${page}&page_size=${pageSize}`)
+export const getSessionMessages = (sid, limit = 200) => request(`/sessions/${sid}/messages?limit=${limit}`)
 export const listDocs = () => request('/docs')
 export const getMetrics = () => request('/metrics')
 export const getBadCases = () => request('/eval/badcases')

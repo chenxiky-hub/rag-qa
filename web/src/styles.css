@@ -47,7 +47,56 @@ button { cursor: pointer; }
 
 /* 会话页 */
 .chat-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-.chat-col .page-head { padding: 20px 28px 0; }
+.chat-col .page-head { display: flex; align-items: center; gap: 10px; padding: 20px 28px 0; }
+.chat-col .page-head h2 { margin: 0; }
+.head-actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+/* 操作区按钮统一规格：ghost/primary 同高同字号，主次只差配色。
+   注意：box-sizing 对 auto 高度元素无效（border 恒加高），所以显式定高 + flex 居中，
+   并让 primary 用透明边框占位——两按钮边框结构完全一致，高度像素级相等。 */
+.head-actions button { height: 34px; padding: 0 16px; font-size: 13px; border-radius: 8px;
+                       display: inline-flex; align-items: center; justify-content: center;
+                       border: 1px solid var(--line); background: #fff; color: var(--soft);
+                       white-space: nowrap; flex-shrink: 0; }
+.head-actions .primary { background: var(--brand); border-color: var(--brand);
+                         color: #fff; font-weight: 600; }
+.head-actions .primary:hover { background: #1d4ed8; border-color: #1d4ed8; }
+.head-actions .ghost-on { background: var(--brand-soft); color: var(--brand); border-color: #d6e4ff; }
+
+/* 历史会话卡片（与 .card/.tbl/.count 同源的设计语言） */
+.session-list { margin: 14px 28px 0; padding: 14px 16px 10px; }
+.session-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.session-head h3 { margin: 0; font-size: 14px; }
+.session-head .close { margin-left: auto; }
+.session-search { width: 240px; margin-left: auto; padding: 6px 10px; font-size: 12px;
+                  border: 1px solid var(--line); border-radius: 7px; }
+.session-search:focus { outline: none; border-color: var(--brand); }
+.session-head .close { margin-left: 0; }
+.session-scroll { max-height: 320px; overflow-y: auto; }
+.session-list .tbl th:last-child, .session-list .tbl td:last-child { text-align: right; }
+.session-list .tbl td:nth-child(2), .session-list .tbl td:nth-child(3) { color: var(--muted); white-space: nowrap; }
+.session-list .tbl tbody tr:hover td { background: #f8fafc; }
+.session-list .tbl tbody tr.current td { background: var(--brand-soft); }
+/* 分页条：按钮与每页选择器共用一套控件规格——同高(28px)、同圆角、同字号、
+   同边框；hover/禁用态也统一。select 需 height 显式声明（replace 元素不受
+   padding 撑高规则影响），appearance 统一去掉浏览器原生箭头样式差异。 */
+.session-pager { display: flex; align-items: center; justify-content: center; gap: 12px;
+                 padding: 10px 0 4px; border-top: 1px solid var(--line); margin-top: 6px; }
+.session-pager button, .pager-select {
+  height: 28px; border: 1px solid var(--line); background: #fff; border-radius: 7px;
+  padding: 0 10px; font-size: 12px; color: var(--soft); box-sizing: border-box;
+  appearance: none; -webkit-appearance: none; outline: none; line-height: 1;
+  font-family: inherit; }
+.session-pager button { white-space: nowrap; padding: 0 12px; }
+.session-pager button:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); }
+.session-pager button:disabled { opacity: 0.45; cursor: not-allowed; }
+.pager-select { width: 62px; padding: 0 22px 0 10px; cursor: pointer;
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='8' height='5' viewBox='0 0 8 5'><path d='M0 0l4 5 4-5z' fill='%238b95a5'/></svg>");
+  background-repeat: no-repeat; background-position: right 8px center; }
+.pager-select:focus { border-color: var(--brand); }
+.pager-size { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.s-title { max-width: 430px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge-current { background: var(--brand-soft); color: var(--brand); font-size: 11px;
+                 padding: 2px 8px; border-radius: 12px; }
 .msgs { flex: 1; overflow-y: auto; padding: 20px 28px; }
 .empty { color: var(--muted); margin-top: 18vh; text-align: center; }
 .empty h3 { color: var(--ink); }
@@ -62,6 +111,7 @@ button { cursor: pointer; }
                       padding: 4px 9px; font-size: 11px; color: var(--soft); }
 .msg-actions button:hover { border-color: var(--brand); color: var(--brand); }
 .meta-inline { font-size: 11px; color: var(--muted); margin-left: 6px; }
+.msg-ts { margin-left: 8px; font-size: 10px; color: var(--muted); font-weight: normal; }
 .composer { padding: 14px 28px 22px; border-top: 1px solid var(--line); background: #fff; }
 .composer textarea { width: 100%; border: 1px solid var(--line); border-radius: 9px; padding: 11px;
                      resize: none; font-size: 14px; }

@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
-import { chat, getTrace, sendFeedback, search, getToken } from '../api.js'
+import { chat, getTrace, sendFeedback, search, getToken,
+         listSessions, getSessionMessages } from '../api.js'
 import { toast } from '../ui.jsx'
 
 // 气泡内图片缩略条布局
@@ -52,6 +53,11 @@ function FunnelStage({ meta, ev }) {
 }
 
 const LAYER_META = [
+  { key: 'query_rewrite', label: '多轮改写(会话)', brief: e => e.degraded ? '改写失败，已用原问题检索' : `历史 ${e.turns_used} 条 → 自包含问题`,
+    render: e => <div>
+      <div className="frow"><span className="frow-k">原始问题</span><span className="frow-v">{e.original}</span></div>
+      <div className="frow"><span className="frow-k">改写后</span><span className="frow-v">{e.rewritten}</span></div>
+    </div> },
   { key: 'embed', label: '问题向量化', brief: e => `${e.model} · ${e.dim} 维` },
   { key: 'recall_dense', label: 'L1 语义召回', brief: e => `${(e.chunk_ids || []).length} 个候选`,
     render: e => <ChunkList ids={e.chunk_ids} scores={e.scores} /> },
@@ -87,19 +93,99 @@ export default function Chat() {
   const [trace, setTrace] = useState(null)
   const [panel, setPanel] = useState('cites')  // cites | trace | search
   const [searchHits, setSearchHits] = useState([])
+  const [sessionId, setSessionId] = useState(() =>
+    's-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8))
   const [voted, setVoted] = useState({})        // trace_id -> label，防重复反馈
   const [replayView, setReplayView] = useState(null)  // {trace_id, stages} 归因回放展示的 trace
   const [commentFor, setCommentFor] = useState(null)  // 正在填写点踩原因的 trace_id
   const [commentText, setCommentText] = useState('')
+  const [sessions, setSessions] = useState([])   // 历史会话列表（当前页）
+  const [showSessions, setShowSessions] = useState(false)
+  const [sessQ, setSessQ] = useState('')        // 会话搜索词（输入即时，请求防抖）
+  const [sessPage, setSessPage] = useState(1)
+  const [sessPageSize, setSessPageSize] = useState(10)
+  const [sessTotal, setSessTotal] = useState(0)
+  const [sessLoading, setSessLoading] = useState(false)
+
+  const fmtTime = ts => ts ? new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) : ''
+  const fmtDay = ts => ts ? new Date(ts).toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' }) : ''
+  // 会话列表用相对时间：今天显示时刻，昨天标注，更早显示日期（生产 IM 通用习惯）
+  const relTime = ts => {
+    if (!ts) return ''
+    const d = new Date(ts), now = new Date()
+    const sameDay = d.toDateString() === now.toDateString()
+    const yest = new Date(now); yest.setDate(now.getDate() - 1)
+    if (sameDay) return fmtTime(ts)
+    if (d.toDateString() === yest.toDateString()) return '昨天 ' + fmtTime(ts)
+    return fmtDay(ts) + ' ' + fmtTime(ts)
+  }
+
+  async function loadSessions(q, page, pageSize) {
+    setSessLoading(true)
+    try {
+      const r = await listSessions(q ?? sessQ, page ?? sessPage, pageSize ?? sessPageSize)
+      setSessions(r.sessions || [])
+      setSessTotal(r.total || 0)
+      if (r.page) setSessPage(r.page)
+    } catch (e) { toast('加载会话列表失败：' + e.message, 'error') }
+    finally { setSessLoading(false) }
+  }
+
+  async function openSessions() {
+    if (showSessions) { setShowSessions(false); return }
+    setShowSessions(true)
+    setSessQ(''); setSessPage(1)
+    await loadSessions('', 1)
+  }
+
+  // 搜索防抖：输入停 350ms 才请求，重置回第 1 页
+  const sessQTimer = React.useRef(null)
+  function onSessQChange(v) {
+    setSessQ(v)
+    clearTimeout(sessQTimer.current)
+    sessQTimer.current = setTimeout(() => loadSessions(v, 1), 350)
+  }
+  const sessPages = Math.max(1, Math.ceil(sessTotal / 10))
+
+  async function resumeSession(sid) {
+    try {
+      const r = await getSessionMessages(sid)
+      const msgs = []
+      for (const m of r.messages || []) {
+        if (m.query) msgs.push({ role: 'user', text: m.query, ts: m.ts })
+        if (m.answer) msgs.push({ role: 'assistant', text: m.answer, ts: m.ts, data: {
+          trace_id: m.trace_id, answer: m.answer,
+          citations: [],   // 恢复的历史消息引用面板置空（引用快照在 trace 里，可点归因回放看）
+          cost: { total_tokens: (m.cost || {}).total_tokens || 0, estimated_cost_cny: (m.cost || {}).estimated_cost_cny || 0, model: (m.cost || {}).model || '' },
+          latency_ms: { total: (m.latency_ms || {}).total || 0 },
+          voted: m.feedback,
+        } })
+      }
+      setMessages(msgs)
+      setSessionId(sid)
+      setTrace(null); setCites([]); setSearchHits([]); setReplayView(null)
+      setVoted(Object.fromEntries((r.messages || []).filter(m => m.feedback)
+        .map(m => [m.trace_id, m.feedback])))
+      setShowSessions(false)
+      setSessPage(1); setSessQ(''); setSessTotal(0)
+      loadSessions('', 1)   // 当前会话徽标要跟着切到恢复的会话，刷新当前页
+    } catch (e) { toast('恢复会话失败：' + e.message, 'error') }
+  }
+
+  function newSession() {
+    setMessages([]); setTrace(null); setCites([]); setSearchHits([])
+    setReplayView(null); setVoted({}); setCommentFor(null); setCommentText('')
+    setSessionId('s-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8))
+  }
 
   async function send() {
     const q = query.trim()
     if (!q || busy) return
     setQuery(''); setBusy(true)
-    setMessages(m => [...m, { role: 'user', text: q }])
+    setMessages(m => [...m, { role: 'user', text: q, ts: new Date().toISOString() }])
     try {
-      const d = await chat(q)
-      setMessages(m => [...m, { role: 'assistant', text: d.answer, data: d }])
+      const d = await chat(q, null, sessionId)
+      setMessages(m => [...m, { role: 'assistant', text: d.answer, ts: new Date().toISOString(), data: d }])
       setCites(d.citations || [])
       setTrace(d)
       setSearchHits([])   // 新一轮提问：清空上一轮的检索结果，点检索标签时按新问题重查
@@ -169,7 +255,56 @@ export default function Chat() {
     <div className="page chat-page">
       <div className="chat-col">
         <div className="page-head"><h2>智能问答</h2>
-          <span className="sub">带引用生成 · 全链路 trace · 单次成本</span></div>
+          <span className="sub">带引用生成 · 全链路 trace · 单次成本</span>
+          <span className="head-actions">
+            <button className="ghost" onClick={openSessions}>
+              {showSessions ? '收起历史' : '历史会话'}</button>
+            <button className="primary" onClick={newSession}>＋ 新会话</button>
+          </span></div>
+        {showSessions && <div className="card session-list">
+          <div className="session-head">
+            <h3>历史会话</h3><span className="count">{sessTotal}</span>
+            <input className="inp session-search" value={sessQ}
+              onChange={e => onSessQChange(e.target.value)}
+              placeholder="搜索会话内容…" />
+            {sessQ && <button className="link" onClick={() => onSessQChange('')}>清空</button>}
+            <button className="link close" onClick={() => setShowSessions(false)}>收起</button>
+          </div>
+          <div className="session-scroll">
+            {sessLoading ? <p className="hint">加载中…</p> :
+             sessions.length === 0 ? <p className="hint">{sessQ ? '没有匹配的会话。' : '暂无历史会话，发起提问后自动保存。'}</p> :
+              <table className="tbl">
+                <thead><tr><th>会话</th><th>轮次</th><th>最后活跃</th><th></th></tr></thead>
+                <tbody>{sessions.map(s0 => <tr key={s0.session_id}
+                    className={s0.session_id === sessionId ? 'current' : ''}>
+                  <td className="s-title">
+                    {s0.session_id === sessionId && <span className="badge-current">当前</span>}
+                    {s0.title}</td>
+                  <td>{Math.floor(s0.msgs / 2)}</td>
+                  <td>{relTime(s0.last_active)}</td>
+                  <td>{s0.session_id === sessionId
+                    ? <span className="hint">进行中</span>
+                    : <button className="link" onClick={() => resumeSession(s0.session_id)}>恢复</button>}</td>
+                </tr>)}</tbody>
+              </table>}
+          </div>
+          {sessTotal > 0 && <div className="session-pager">
+            <span className="hint">共 {sessTotal} 条</span>
+            <span className="pager-size">
+              每页
+              <select className="pager-select" value={sessPageSize} disabled={sessLoading}
+                onChange={e => { setSessPageSize(Number(e.target.value)); setSessPage(1); loadSessions(sessQ, 1, Number(e.target.value)) }}>
+                {[10, 20, 50, 100].map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+              条
+            </span>
+            <button className="ghost" disabled={sessPage <= 1 || sessLoading}
+              onClick={() => loadSessions(sessQ, sessPage - 1, sessPageSize)}>‹ 上一页</button>
+            <span className="hint">第 {sessPage} / {Math.max(1, Math.ceil(sessTotal / sessPageSize))} 页</span>
+            <button className="ghost" disabled={sessPage >= Math.ceil(sessTotal / sessPageSize) || sessLoading}
+              onClick={() => loadSessions(sessQ, sessPage + 1, sessPageSize)}>下一页 ›</button>
+          </div>}
+        </div>}
         <div className="msgs">
           {messages.length === 0 && <div className="empty">
             <h3>从企业文档中找答案</h3>
@@ -178,7 +313,10 @@ export default function Chat() {
           </div>}
           {messages.map((m, i) => (
             <div key={i} className={`msg ${m.role} ${m.error ? 'err' : ''}`}>
-              <div className="who">{m.role === 'user' ? '我' : '助手'}</div>
+              <div className="who">
+                {m.role === 'user' ? '我' : '助手'}
+                {m.ts && <span className="msg-ts">{fmtDay(m.ts)} {fmtTime(m.ts)}</span>}
+              </div>
               <div className="bubble">{m.text}</div>
               {m.data?.citations?.some(c => c.image_id) &&
                 <div className="bubble-imgs" style={bubbleImgsStyle}>
@@ -209,6 +347,8 @@ export default function Chat() {
                 <button onClick={() => replay(m.data.trace_id)}>🔍 归因回放</button>
                 <span className="meta-inline">trace {m.data.trace_id} · {m.data.cost.total_tokens} tokens
                   · ¥{m.data.cost.estimated_cost_cny} · {(m.data.latency_ms.total / 1000).toFixed(2)}s</span>
+                {m.data.voted &&
+                  <span className="meta-inline">{m.data.voted === 'good' ? '✓ 已评价：有帮助' : '✓ 已评价：答得不对'}</span>}
                 {commentFor === m.data.trace_id &&
                   <span style={{ display: 'flex', gap: 6, width: '100%' }}>
                     <input className="inp" style={{ flex: 1 }} value={commentText}
