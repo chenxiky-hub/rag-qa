@@ -135,6 +135,25 @@ button.link { background: none; border: none; color: var(--brand); font-size: 12
 .tabs button { flex: 1; padding: 12px 6px; border: none; background: none; color: var(--muted);
                font-size: 12px; border-bottom: 2px solid transparent; }
 .tabs button.on { color: var(--brand); border-bottom-color: var(--brand); font-weight: 600; }
+
+/* 开发者中心分步导航（stepper）：节点+连线，接入流程可视化。
+   当前步=实心品牌色；已过步=品牌色描边打勾；未到步=灰边框数字。连线随进度点亮。 */
+.stepper { display: flex; align-items: center; }
+.step { display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+        padding: 4px 6px; border-radius: 8px; flex-shrink: 0; }
+.step:hover .step-label { color: var(--brand); }
+.step-dot { width: 26px; height: 26px; border-radius: 50%; display: inline-flex;
+            align-items: center; justify-content: center; font-size: 12px; font-weight: 600;
+            border: 2px solid var(--line); color: var(--muted); background: #fff;
+            transition: all .15s; }
+.step-label { font-size: 13px; color: var(--soft); white-space: nowrap; }
+.step.on .step-dot { background: var(--brand); border-color: var(--brand); color: #fff; }
+.step.on .step-label { color: var(--brand); font-weight: 600; }
+.step.done .step-dot { border-color: var(--brand); color: var(--brand); }
+.step.done .step-label { color: var(--soft); }
+.step-line { flex: 1; min-width: 24px; height: 2px; background: var(--line);
+             margin: 0 4px; transition: background .15s; }
+.step-line.done { background: var(--brand); }
 .panel-body { flex: 1; overflow-y: auto; padding: 14px; }
 .cite { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
 .cite-mark { color: var(--brand); font-size: 11px; font-weight: 600; margin-bottom: 6px; }
@@ -159,6 +178,23 @@ button.link { background: none; border: none; color: var(--brand); font-size: 12
          padding: 2px 8px; border-radius: 12px; }
 .lbl { display: block; font-size: 11px; color: var(--muted); margin: 8px 0 5px; }
 .inp { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.inp:focus { outline: none; border-color: var(--brand); }
+
+/* 主按钮（全局组件类）：实心品牌蓝、34px 标准控件高（与 .head-actions 一致）。
+   此前 Developers 调试台直接写 className="primary" 但该类只在 .head-actions
+   作用域存在，按钮回落到浏览器默认样式——提升为正式组件类杜绝再犯。 */
+button.primary { height: 34px; padding: 0 18px; border: 1px solid var(--brand);
+                 border-radius: 8px; background: var(--brand); color: #fff;
+                 font-size: 13px; font-weight: 600; cursor: pointer;
+                 display: inline-flex; align-items: center; justify-content: center;
+                 white-space: nowrap; }
+button.primary:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+button.primary:disabled { opacity: .5; cursor: not-allowed; }
+
+/* 调试台控件行：输入/下拉/按钮同高一行（表单行内控件共享一个高度规格） */
+.dev-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.dev-controls .inp { height: 36px; padding: 0 11px; }
+.dev-controls button.primary { height: 36px; }
 .row { display: flex; gap: 8px; align-items: center; }
 .file-btn { display: inline-block; margin-top: 10px; cursor: pointer; }
 .file-btn input { display: none; }

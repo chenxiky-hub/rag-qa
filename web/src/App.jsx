@@ -6,11 +6,13 @@ import Chat from './pages/Chat.jsx'
 import Knowledge from './pages/Knowledge.jsx'
 import Eval from './pages/Eval.jsx'
 import Admin from './pages/Admin.jsx'
+import Developers from './pages/Developers.jsx'
 
 const NAV = [
   { to: '/chat', label: '问答', icon: '💬' },
   { to: '/knowledge', label: '知识库', icon: '📚' },
   { to: '/eval', label: '评测与归因', icon: '📈' },
+  { to: '/developers', label: '开发者中心', icon: '🔌' },
   { to: '/admin', label: '管理', icon: '⚙️' }
 ]
 
@@ -89,6 +91,7 @@ export default function App() {
           <Route path="/chat" element={<Chat />} />
           <Route path="/knowledge" element={<Knowledge dept={dept} />} />
           <Route path="/eval" element={<Eval />} />
+          <Route path="/developers" element={<Developers />} />
           <Route path="/admin" element={<Admin mode={mode} />} />
           <Route path="*" element={<Navigate to="/chat" replace />} />
         </Routes>
