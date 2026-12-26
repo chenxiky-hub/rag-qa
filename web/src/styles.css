@@ -166,6 +166,21 @@ button { cursor: pointer; }
 .dept-card.on b { color: #2563eb; }
 .login-foot { margin-top: auto; padding-top: 6vh; font-size: 11px; color: #b3bcc9;
               position: relative; z-index: 1; }
+
+/* 文档列表：标题+过滤框一行（与 session-head 同构） */
+.doc-list-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.doc-list-head h3 { margin: 0; }
+.doc-search { width: 230px; margin-left: auto; padding: 6px 10px; font-size: 12px;
+              border: 1px solid var(--line); border-radius: 7px; }
+.doc-search:focus { outline: none; border-color: var(--brand); }
+.doc-pager { margin-top: 4px; }
+
+/* 侧栏退出登录：低调 ghost 小按钮（hover 浮出危险色，不打扰主界面） */
+.nav-foot .logout-btn { display: block; margin: 8px auto 0; border: 1px solid var(--line);
+                        background: #fff; border-radius: 6px; padding: 4px 14px;
+                        font-size: 11px; color: var(--muted); cursor: pointer;
+                        transition: all .12s; }
+.nav-foot .logout-btn:hover { border-color: #ef4444; color: #ef4444; background: #fef2f2; }
 .composer { padding: 14px 28px 22px; border-top: 1px solid var(--line); background: #fff; }
 .composer textarea { width: 100%; border: 1px solid var(--line); border-radius: 9px; padding: 11px;
                      resize: none; font-size: 14px; }

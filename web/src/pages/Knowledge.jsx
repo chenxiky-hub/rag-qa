@@ -9,6 +9,17 @@ export default function Knowledge({ dept }) {
   const [probe, setProbe] = useState('')
   const [chunks, setChunks] = useState([])
   const [msg, setMsg] = useState('')
+  const [q, setQ] = useState('')                 // 文档名过滤（前端内存过滤，列表本来全量拉取）
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(10)
+  // 客户端过滤 + 分页：文档接口是全量返回（数量级小），无需后端分页；
+  // 搜索按标题/doc_id 匹配，翻页/搜索/改每页条数都重置回第 1 页语义正确处
+  const filtered = docs.filter(d =>
+    !q.trim() || d.title.toLowerCase().includes(q.trim().toLowerCase())
+    || d.doc_id.toLowerCase().includes(q.trim().toLowerCase()))
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pageDocs = filtered.slice((safePage - 1) * pageSize, safePage * pageSize)
 
   async function load() {
     try { setDocs(await listDocs()) } catch (e) { setMsg('加载失败：' + e.message) }
@@ -127,11 +138,17 @@ export default function Knowledge({ dept }) {
         </section>
       </div>
       <section className="card">
-        <h3>文档列表 <span className="count">{docs.length}</span></h3>
+        <div className="doc-list-head">
+          <h3>文档列表 <span className="count">{filtered.length}</span></h3>
+          <input className="inp doc-search" value={q}
+            onChange={e => { setQ(e.target.value); setPage(1) }}
+            placeholder="按文档名 / doc_id 过滤…" />
+        </div>
         <table className="tbl">
           <thead><tr><th>文档</th><th>当前版本</th><th>状态</th><th>可见部门</th><th>doc_id</th><th>操作</th></tr></thead>
-          <tbody>{docs.length === 0 ? <tr><td colSpan="6" className="hint">暂无文档</td></tr> :
-            docs.map(d => <tr key={d.doc_id}>
+          <tbody>{pageDocs.length === 0 ? <tr><td colSpan="6" className="hint">
+            {q ? '没有匹配的文档。' : '暂无文档'}</td></tr> :
+            pageDocs.map(d => <tr key={d.doc_id}>
               <td><b>{d.title}</b></td><td>v{d.current_version}</td>
               <td><span className={d.status === 'active' ? 'ok' : ''}>{d.status}</span></td>
               <td>{d.dept.join(', ') || <span className="hint">未分配（受限用户不可见）</span>}</td>
@@ -143,6 +160,19 @@ export default function Knowledge({ dept }) {
             </tr>)}
           </tbody>
         </table>
+        {filtered.length > 0 && <div className="session-pager doc-pager">
+          <span className="hint">共 {filtered.length} 条</span>
+          <span className="pager-size">每页
+            <select className="pager-select" value={pageSize}
+              onChange={e => { setPageSize(Number(e.target.value)); setPage(1) }}>
+              {[10, 20, 50, 100].map(n => <option key={n} value={n}>{n}</option>)}
+            </select>条</span>
+          <button className="ghost" disabled={safePage <= 1}
+            onClick={() => setPage(safePage - 1)}>‹ 上一页</button>
+          <span className="hint">第 {safePage} / {totalPages} 页</span>
+          <button className="ghost" disabled={safePage >= totalPages}
+            onClick={() => setPage(safePage + 1)}>下一页 ›</button>
+        </div>}
       </section>
     </div>
   )

@@ -107,10 +107,9 @@ export default function App() {
           {user && <div className="who">
             {user.user_id}<br />
             <small>部门 {(user.dept || []).join(', ') || '无'} · {user.role}</small>
-            <button className="link" style={{ display: 'block', margin: '6px auto 0' }}
-              onClick={async () => {
-                clearToken(); setUser(null)
-              }}>退出登录</button>
+            <button className="logout-btn" onClick={async () => {
+              clearToken(); setUser(null)
+            }}>退出登录</button>
           </div>}
         </div>
       </aside>
