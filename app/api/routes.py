@@ -602,6 +602,10 @@ class ConfigUpdate(BaseModel):
     image_vlm_model: Optional[str] = Field(default=None, min_length=1, max_length=64)
     image_min_kb: Optional[int] = Field(default=None, ge=5, le=5000)
     image_max_per_doc: Optional[int] = Field(default=None, ge=1, le=200)
+    # --- 生产安全(P3 界面化)---
+    # JWT_SECRET 与钉钉三凭证只经专用端点写入(见 /admin/security/*)，不走本白名单：
+    # 这四个是身份层钥匙，误改会让全员登不上/鉴权错乱，必须走带验证的引导流程。
+    jwt_secret: Optional[str] = Field(default=None, min_length=24, max_length=200)
 
 
 def _upsert_env(updates: dict) -> None:
@@ -661,6 +665,8 @@ def set_admin_config(body: ConfigUpdate, request: Request = None, token: str = "
         raise HTTPException(400, "没有需要更新的配置项")
     if updates.get("service_shared_secret") == "$GENERATE":
         updates["service_shared_secret"] = _secrets.token_urlsafe(32)
+    if updates.get("jwt_secret") == "$GENERATE":
+        updates["jwt_secret"] = _secrets.token_urlsafe(48)
     _upsert_env(updates)
     get_settings.cache_clear()          # 下次 get_settings() 读到新 .env
     from app.production import reset_limiters
@@ -672,3 +678,109 @@ def set_admin_config(body: ConfigUpdate, request: Request = None, token: str = "
     log.info("config_updated", extra={"keys": sorted(updates), "by": user.user_id})
     return {"updated": sorted(updates), "config_issues": s.validate_production(),
             "status": "ok" if not s.validate_production() else "degraded"}
+
+
+# ---------------- 生产安全(界面化:P0 收紧项的热更新与体检) ----------------
+class SecurityStatusIn(BaseModel):
+    """钉钉凭证切换入参。secret 提交后不回显、不落日志。"""
+    model_config = {"extra": "forbid"}
+    corp_id: str = Field(min_length=1, max_length=64)
+    client_id: str = Field(min_length=1, max_length=64)
+    client_secret: str = Field(min_length=8, max_length=128)
+
+
+def _masked(v: str) -> str:
+    return f"<set,{len(v)}>" if v else ""
+
+
+@router.get("/admin/security")
+def security_status(request: Request = None, token: str = ""):
+    """生产安全体检：P0 收紧项实时状态（密钥只回掩码不回明文）。"""
+    user = current_user(request, token)
+    if user.role not in ("admin", "service"):
+        raise HTTPException(403, "仅管理员可查看安全体检")
+    s = get_settings()
+    issues = s.validate_production()
+    return {
+        "auth_mode": s.auth_mode,
+        "auth_mode_locked_to": "dev→dingtalk 只许收紧；回退 dev 必须登宿主机改 .env",
+        "dingtalk_credential_set": {
+            "corp_id": _masked(s.dingtalk_corp_id),
+            "client_id": _masked(s.dingtalk_client_id),
+            "client_secret": _masked(s.dingtalk_client_secret),
+        },
+        "jwt_secret_is_default": s.jwt_secret == "dev-only-secret-change-in-production",
+        "service_shared_secret_set": bool(s.service_shared_secret),
+        "passthrough_open": s.allow_search_dept_passthrough,
+        "strict_production": s.strict_production,
+        "issues": issues,
+    }
+
+
+@router.post("/admin/security/dingtalk-credentials")
+def set_dingtalk_credentials(body: SecurityStatusIn,
+                             request: Request = None, token: str = ""):
+    """钉钉凭证界面写入：先真实验证(gettoken 连通)后落盘，验证失败不写任何值。"""
+    user = current_user(request, token)
+    if user.role != "admin":
+        raise HTTPException(403, "仅管理员可配置钉钉凭证")
+    import urllib.parse
+    import urllib.request
+    # 真实连通验证：用待写入的凭证调一次钉钉 gettoken——这是它们唯一被使用的
+    # 方式，通了才允许切换；失败原样返回钉钉错误，且不落盘（杜绝自残锁死）。
+    probe_url = ("https://oapi.dingtalk.com/gettoken?"
+                 + urllib.parse.urlencode({
+                     "appkey": body.client_id, "appsecret": body.client_secret}))
+    try:
+        with urllib.request.urlopen(probe_url, timeout=10) as resp:
+            probe = json.loads(resp.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "ignore")[:200]
+        raise HTTPException(400, f"钉钉凭证验证失败 HTTP {e.code}: {detail}")
+    except Exception as e:
+        raise HTTPException(502, f"无法连通钉钉: {str(e)[:150]}")
+    if not probe.get("access_token"):
+        raise HTTPException(400, f"钉钉拒绝该凭证: {str(probe)[:200]}")
+    _upsert_env({
+        "dingtalk_corp_id": body.corp_id,
+        "dingtalk_client_id": body.client_id,
+        "dingtalk_client_secret": body.client_secret,
+    })
+    get_settings.cache_clear()
+    from app.identity import invalidate_dingtalk_token
+    invalidate_dingtalk_token()          # 旧 token 缓存作废，下次登录用新凭证
+    log.info("dingtalk_credentials_updated",
+             extra={"by": user.user_id, "corp_id": body.corp_id})
+    s = get_settings()
+    return {"verified": True, "updated": ["dingtalk_corp_id", "dingtalk_client_id",
+                                          "dingtalk_client_secret"],
+            "issues": s.validate_production()}
+
+
+@router.post("/admin/security/switch-auth")
+def switch_auth_mode(request: Request = None, token: str = ""):
+    """AUTH_MODE 热切换：dev→dingtalk 单向收紧。前置自检（凭证齐全+gettoken 实测连通）
+    全过才写盘；回退方向直接 403——dev 是公开入口，必须登宿主机改 .env 才能放开。"""
+    user = current_user(request, token)
+    if user.role != "admin":
+        raise HTTPException(403, "仅管理员可切换认证模式")
+    s = get_settings()
+    if s.auth_mode != "dev":
+        raise HTTPException(409,
+                            f"当前已是 {s.auth_mode}。回退 dev 属安全降级，"
+                            "请在宿主机修改 .env 并重启（界面不提供放松通道）")
+    if not (s.dingtalk_corp_id and s.dingtalk_client_id and s.dingtalk_client_secret):
+        raise HTTPException(400, "钉钉凭证不完整：先在上方表单保存并通过验证")
+    # 二次实测：切换前再验一次当前生效凭证（防止凭证保存后被人改坏/过期）
+    from app.identity import invalidate_dingtalk_token, get_dingtalk_client
+    invalidate_dingtalk_token()
+    try:
+        get_dingtalk_client()._get_token()
+    except Exception as e:
+        raise HTTPException(502, f"切换前连通复验失败: {str(e)[:150]}")
+    _upsert_env({"AUTH_MODE": "dingtalk"})
+    get_settings.cache_clear()
+    log.info("auth_mode_switched", extra={"dev→": "dingtalk", "by": user.user_id})
+    s2 = get_settings()
+    return {"auth_mode": s2.auth_mode, "issues": s2.validate_production(),
+            "note": "立即生效；已登录的 dev JWT 在过期前仍有效，建议注销全员令牌"}

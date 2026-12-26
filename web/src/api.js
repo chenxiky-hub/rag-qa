@@ -135,6 +135,11 @@ export const getConfig = () => request('/admin/config')
 export const setConfig = (patch) => request('/admin/config', {
   method: 'POST', body: JSON.stringify(patch)
 })
+export const getSecurity = () => request('/admin/security')
+export const setDingTalkCredentials = (c) => request('/admin/security/dingtalk-credentials', {
+  method: 'POST', body: JSON.stringify(c)
+})
+export const switchAuthMode = () => request('/admin/security/switch-auth', { method: 'POST' })
 export const deleteDoc = (docId) => request(`/docs/${docId}`, { method: 'DELETE' })
 export const updateDocDept = (docId, dept) => request(`/docs/${docId}/dept`, {
   method: 'PATCH', body: JSON.stringify({ dept })

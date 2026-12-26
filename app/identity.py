@@ -170,6 +170,12 @@ def get_dingtalk_client() -> DingTalkClient:
         return _client
 
 
+def invalidate_dingtalk_token() -> None:
+    """凭证热更新后由配置层调用：作废 token 缓存，下次请求用新凭证重取。"""
+    if _client is not None:
+        _client.invalidate_token()
+
+
 # ---------------- 用户档案(登录链路的持久化层) ----------------
 # 读写全部委托 identity_store(双后端同形),本层只做登录语义编排。
 

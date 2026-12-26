@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { archiveTraces, getMetrics, getConfig, setConfig } from '../api.js'
+import { archiveTraces, getMetrics, getConfig, setConfig,
+         getSecurity, setDingTalkCredentials, switchAuthMode } from '../api.js'
 import { toast } from '../ui.jsx'
 
 export default function Admin({ mode }) {
@@ -15,6 +16,9 @@ export default function Admin({ mode }) {
   const [rrTopN, setRrTopN] = useState('')
   const [budgetInput, setBudgetInput] = useState('')
   const [imgBackend, setImgBackend] = useState('vlm-api')
+  const [sec, setSec] = useState(null)
+  const [dd, setDd] = useState({ corp_id: '', client_id: '', client_secret: '' })
+  const [switching, setSwitching] = useState(false)
 
   async function loadConfig() {
     try {
@@ -29,7 +33,36 @@ export default function Admin({ mode }) {
       if (c.context_token_budget != null) setBudgetInput(String(c.context_token_budget))
     } catch (e) { /* 非 admin 角色会 403,静默 */ }
   }
-  useEffect(() => { loadConfig() }, [])
+  useEffect(() => { loadConfig(); loadSecurity() }, [])
+
+  async function loadSecurity() {
+    try { setSec(await getSecurity()) } catch { /* 非 admin 403 静默 */ }
+  }
+
+  async function saveDingTalk() {
+    if (!dd.corp_id || !dd.client_id || dd.client_secret.length < 8) {
+      toast('请填写完整的 corp_id / client_id / client_secret(≥8位)', 'bad'); return
+    }
+    setSwitching(true)
+    try {
+      const r = await setDingTalkCredentials(dd)
+      toast('凭证已验证并保存' + (r.issues?.length ? `（剩余体检项 ${r.issues.length}）` : '（体检全绿）'), 'ok')
+      setDd({ corp_id: '', client_id: '', client_secret: '' })
+      await loadSecurity()
+    } catch (e) { toast('验证/保存失败：' + e.message, 'bad') }
+    finally { setSwitching(false) }
+  }
+
+  async function doSwitchAuth() {
+    if (!confirm('确认切换到钉钉登录？切换后 dev 假登录立即关闭，未配置钉钉的用户将无法登录。')) return
+    setSwitching(true)
+    try {
+      const r = await switchAuthMode()
+      toast(`已切换到 ${r.auth_mode}` + (r.issues?.length ? `（剩余体检项 ${r.issues.length}）` : '，体检全绿'), 'ok')
+      await loadSecurity()
+    } catch (e) { toast('切换失败：' + e.message, 'bad') }
+    finally { setSwitching(false) }
+  }
 
   async function saveConfig(patch, okMsg) {
     setSavingCfg(true)
@@ -116,6 +149,52 @@ export default function Admin({ mode }) {
           {issues.length === 0 ? <p className="hint">✓ JWT 密钥、CORS 白名单、平台网关、钉钉凭证均符合生产要求。</p> :
             <ul className="issues">{issues.map((i, n) => <li key={n}>{i}</li>)}</ul>}
           <p className="hint">设 STRICT_PRODUCTION=true 时，存在告警将直接拒绝启动——带病上线比停机更危险。</p>
+        </section>
+        <section className="card">
+          <h3>生产安全 <span className="hint">体检实时 · 热更新 · 失败不落盘</span></h3>
+          {sec && <>
+            <table className="tbl" style={{ marginBottom: 10 }}>
+              <tbody>
+                <tr><td>认证模式</td>
+                  <td className={sec.auth_mode === 'dingtalk' ? 'ok' : 'warn'}>
+                    <b>{sec.auth_mode}</b>
+                    {sec.auth_mode === 'dev' && ' —— 假登录开放，任何知道端口的人可进入'}</td></tr>
+                <tr><td>JWT 密钥</td>
+                  <td className={sec.jwt_secret_is_default ? 'warn' : 'ok'}>
+                    {sec.jwt_secret_is_default ? '仍是开发默认值' : '✓ 已是强随机值'}</td></tr>
+                <tr><td>钉钉凭证</td>
+                  <td>{Object.entries(sec.dingtalk_credential_set).map(([k, v]) => (
+                    <span key={k} style={{ marginRight: 10 }}>
+                      {k}: {v ? <code>{v}</code> : <span className="warn">未设置</span>}
+                    </span>))}</td></tr>
+                <tr><td>透传开关</td>
+                  <td className={sec.passthrough_open ? 'warn' : 'ok'}>
+                    {sec.passthrough_open ? '开(安全降级)' : '✓ 关闭'}</td></tr>
+                <tr><td>强校验</td>
+                  <td className={sec.strict_production ? 'ok' : 'warn'}>
+                    {sec.strict_production ? '✓ STRICT_PRODUCTION=true' : '未开启(启动不拦截告警)'}</td></tr>
+              </tbody>
+            </table>
+            {sec.auth_mode === 'dev' && <>
+              <p className="hint" style={{ margin: '6px 0' }}>
+                ① 填写钉钉应用凭证（Open Platform → 应用凭证），保存时后端会先<b>真实验证连通</b>（调 gettoken），失败不落盘；② 验证通过后点切换，dev 假登录立即关闭。回退 dev 不提供界面通道——请登宿主机改 .env。</p>
+              <div className="dev-controls" style={{ marginBottom: 6 }}>
+                <input className="inp" style={{ flex: 1 }} placeholder="CorpId（企业 ID）"
+                  value={dd.corp_id} onChange={e => setDd({ ...dd, corp_id: e.target.value })} />
+                <input className="inp" style={{ flex: 1 }} placeholder="AppKey（client_id）"
+                  value={dd.client_id} onChange={e => setDd({ ...dd, client_id: e.target.value })} />
+                <input className="inp" style={{ flex: 1 }} type="password" placeholder="AppSecret（≥8 位，不回显）"
+                  value={dd.client_secret} onChange={e => setDd({ ...dd, client_secret: e.target.value })} />
+                <button className="primary" disabled={switching}
+                  onClick={saveDingTalk}>{switching ? '验证中…' : '验证并保存'}</button>
+              </div>
+              <button className="primary" disabled={switching}
+                onClick={doSwitchAuth}>② 切换到钉钉登录（单向）</button>
+            </>}
+            {sec.issues?.length > 0 &&
+              <ul className="issues" style={{ marginTop: 8 }}>
+                {sec.issues.map((i, n) => <li key={n}>{i}</li>)}</ul>}
+          </>}
         </section>
       </div>
 
