@@ -61,6 +61,18 @@ class BaseStore(ABC):
 
     @abstractmethod
     def list_bad_cases(self, limit: int = 100) -> list[dict]: ...
+
+    @abstractmethod
+    def append_chat_message(self, session_id: str, user_id: str, role: str,
+                            query: str = "", answer: str = "", trace_id: str = "") -> None: ...
+
+    @abstractmethod
+    def get_chat_history(self, session_id: str, user_id: str, limit: int = 6) -> list[dict]:
+        """会话最近 N 条消息（旧→新）。user_id 绑定——防跨用户读会话。"""
+
+    @abstractmethod
+    def list_sessions(self, user_id: str, limit: int = 50) -> list[dict]:
+        """用户的历史会话列表（最后活跃倒序）：sid/标题(首问)/最后活跃/消息数。"""
     @abstractmethod
     def delete_doc(self, doc_id: str):
         """删除文档：元信息与全部版本 chunk 物理清除，派生索引同步清理。
@@ -114,6 +126,11 @@ class MemoryStore(BaseStore):
             trace_id TEXT PRIMARY KEY, user_id TEXT, dept TEXT, query TEXT,
             ts TEXT, stages TEXT, answer TEXT, feedback TEXT, comment TEXT DEFAULT '',
             latency_breakdown TEXT, cost TEXT, archived_at TEXT);
+        CREATE TABLE IF NOT EXISTS chat_message (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, user_id TEXT,
+            role TEXT, query TEXT, answer TEXT, trace_id TEXT, ts TEXT);
+        CREATE INDEX IF NOT EXISTS idx_chat_msg_sid ON chat_message(session_id, id);
+        CREATE INDEX IF NOT EXISTS idx_chat_msg_user ON chat_message(user_id, id);
         CREATE INDEX IF NOT EXISTS idx_qa_trace_ts ON qa_trace(ts);
         CREATE INDEX IF NOT EXISTS idx_qa_trace_fb ON qa_trace(feedback);
         CREATE TABLE IF NOT EXISTS vec_cache (
@@ -443,6 +460,75 @@ class MemoryStore(BaseStore):
             self._conn.commit()
             return cur.rowcount
 
+    def append_chat_message(self, session_id, user_id, role, query="", answer="", trace_id=""):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO chat_message (session_id,user_id,role,query,answer,trace_id,ts) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (session_id, user_id, role, query, answer, trace_id,
+                 datetime.now().isoformat()))
+            self._conn.commit()
+
+    def get_chat_history(self, session_id, user_id, limit=6):
+        rows = self._conn.execute(
+            "SELECT role,query,answer,trace_id,ts FROM chat_message "
+            "WHERE session_id=? AND user_id=? ORDER BY id DESC LIMIT ?",
+            (session_id, user_id, limit)).fetchall()
+        rows.reverse()   # 取最近 N 条后反转为旧→新，供改写器按时间序读
+        return [dict(r) for r in rows]
+
+    def list_sessions(self, user_id, limit=50, q="", page=1, page_size=20):
+        """历史会话列表：最后活跃倒序 + 内容搜索 + 服务端分页。
+
+        q 搜索会话内全部提问/回答文本（LIKE），任一条命中则整个会话入选。
+        返回 {sessions, total, page, page_size}；兼容旧调用（不传分页=取 limit 条）。
+        """
+        # 内存聚合（该用户全部会话）→ 过滤 → 排序 → 切片。当前量级（单用户会话数
+        # 远小于分页库收益点）选简单正确的实现；会话数破千再考虑 SQL 窗口函数。
+        rows = self._conn.execute(
+            """SELECT session_id, MIN(ts) AS started, MAX(ts) AS last_active,
+                      COUNT(*) AS msgs,
+                      (SELECT query FROM chat_message m2
+                       WHERE m2.session_id = m.session_id AND m2.user_id = m.user_id
+                         AND query != '' ORDER BY id LIMIT 1) AS title
+               FROM chat_message m WHERE user_id=?
+               GROUP BY session_id ORDER BY MAX(ts) DESC""",
+            (user_id,)).fetchall()
+        all_rows = [{"session_id": r["session_id"], "title": (r["title"] or "(无文字)")[:40],
+                     "started": r["started"], "last_active": r["last_active"],
+                     "msgs": r["msgs"]} for r in rows]
+        if q:
+            needle = q.lower()
+            hit_sids = {r["session_id"] for r in self._conn.execute(
+                "SELECT DISTINCT session_id FROM chat_message "
+                "WHERE user_id=? AND (query LIKE ? OR answer LIKE ?)",
+                (user_id, f"%{q}%", f"%{q}%")).fetchall()}
+            # 标题（首问）也参与匹配；LIKE 大小写敏感性由存储引擎决定，统一 lower 双保险
+            all_rows = [x for x in all_rows
+                        if x["session_id"] in hit_sids or needle in x["title"].lower()]
+        total = len(all_rows)
+        page = max(1, int(page))
+        page_size = max(1, min(int(page_size), 100))
+        start = (page - 1) * page_size
+        return {"sessions": all_rows[start:start + page_size],
+                "total": total, "page": page, "page_size": page_size}
+
+    def get_session_messages(self, session_id, user_id, limit=200):
+        """恢复会话：按消息序返回双条成组数据（含 trace 元数据，供前端反馈/归因）。"""
+        rows = self._conn.execute(
+            """SELECT m.role, m.query, m.answer, m.trace_id, m.ts,
+                      t.feedback, t.comment, t.latency_breakdown, t.cost
+               FROM chat_message m LEFT JOIN qa_trace t ON m.trace_id = t.trace_id
+               WHERE m.session_id=? AND m.user_id=? ORDER BY m.id ASC LIMIT ?""",
+            (session_id, user_id, limit)).fetchall()
+        # 与 MySQL 版同形：latency_breakdown → latency_ms（前端不感知后端差异）
+        return [{"role": r["role"], "query": r["query"], "answer": r["answer"],
+                 "trace_id": r["trace_id"], "ts": r["ts"],
+                 "feedback": r["feedback"], "comment": r["comment"],
+                 "latency_ms": json.loads(r["latency_breakdown"] or "{}"),
+                 "cost": json.loads(r["cost"] or "{}")}
+                for r in rows]
+
     def metrics_aggregate(self) -> dict:
         """SQL 聚合代替全表扫描;阶段分位数取最近 5000 条(ts 索引截断)。"""
         with self._lock:
@@ -589,6 +675,32 @@ class MySQLMilvusStore(BaseStore):
                 cur.execute("ALTER TABLE qa_trace ADD COLUMN comment TEXT")
             except Exception:
                 pass
+            # 多轮改写:会话消息表(session_id+user_id 绑定,查询改写器读最近 N 轮)
+            # collation 红线:本表与 JOIN 对象 qa_trace 必须一致,否则 '=' 报 1267。
+            # 存量 qa_trace 是库默认(utf8mb4_0900_ai_ci,init_db 建表未显式指定),
+            # 故本表建表/迁移都向 0900_ai_ci 对齐——先查 qa_trace 实际 collation 动态跟随。
+            cur.execute("""CREATE TABLE IF NOT EXISTS chat_message (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY, session_id VARCHAR(64) NOT NULL,
+                user_id VARCHAR(64) NOT NULL, role VARCHAR(16), query MEDIUMTEXT,
+                answer MEDIUMTEXT, trace_id VARCHAR(64),
+                ts DATETIME DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_chat_msg_sid (session_id, id)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+            try:
+                cur.execute("ALTER TABLE chat_message ADD INDEX idx_chat_msg_user (user_id, id)")
+            except Exception:
+                pass   # 1061 已存在
+            # 动态对齐:读 qa_trace 的 collation,本表不一致则 CONVERT 过去(两表同源即可 JOIN)
+            cur.execute("""SELECT TABLE_COLLATION FROM information_schema.TABLES
+                           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='qa_trace'""")
+            _row = cur.fetchone()
+            _qc = _row[0] if _row and _row[0] else "utf8mb4_0900_ai_ci"
+            cur.execute("""SELECT TABLE_COLLATION FROM information_schema.TABLES
+                           WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='chat_message'""")
+            _row2 = cur.fetchone()
+            if _row2 and _row2[0] and _row2[0] != _qc:
+                cur.execute(f"ALTER TABLE chat_message CONVERT TO CHARACTER SET utf8mb4 "
+                            f"COLLATE {_qc}")
             # P2 图片双通道:存量 chunk 表幂等补 image_id 列(1060 已存在则吞掉)
             try:
                 cur.execute("ALTER TABLE chunk ADD COLUMN image_id VARCHAR(80) DEFAULT ''")
@@ -1070,6 +1182,77 @@ class MySQLMilvusStore(BaseStore):
                         (days,))
             affected = cur.rowcount
         return affected
+
+    def append_chat_message(self, session_id, user_id, role, query="", answer="", trace_id=""):
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                """INSERT INTO chat_message
+                   (session_id,user_id,role,query,answer,trace_id) VALUES (%s,%s,%s,%s,%s,%s)""",
+                (session_id, user_id, role, query, answer, trace_id))
+
+    def get_chat_history(self, session_id, user_id, limit=6):
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                """SELECT role,query,answer,trace_id,ts FROM chat_message
+                   WHERE session_id=%s AND user_id=%s ORDER BY id DESC LIMIT %s""",
+                (session_id, user_id, limit))
+            rows = cur.fetchall()
+        rows = list(rows)
+        rows.reverse()   # 取最近 N 条后反转为旧→新，供改写器按时间序读
+        return [{"role": r[0], "query": r[1], "answer": r[2], "trace_id": r[3],
+                 "ts": str(r[4])} for r in rows]
+
+    def list_sessions(self, user_id, limit=50, q="", page=1, page_size=20):
+        """历史会话列表：最后活跃倒序 + 内容搜索 + 服务端分页（语义同 memory 版）。"""
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                """SELECT session_id, MIN(ts) AS started, MAX(ts) AS last_active,
+                          COUNT(*) AS msgs,
+                          (SELECT query FROM chat_message m2
+                           WHERE m2.session_id = m.session_id AND m2.user_id = m.user_id
+                             AND m2.query != '' ORDER BY m2.id LIMIT 1) AS title
+                   FROM chat_message m WHERE user_id=%s
+                   GROUP BY session_id ORDER BY MAX(ts) DESC""", (user_id,))
+            rows = cur.fetchall()
+        all_rows = [{"session_id": r[0], "title": (r[4] or "(无文字)")[:40],
+                     "started": str(r[1]), "last_active": str(r[2]), "msgs": r[3]}
+                    for r in rows]
+        if q:
+            with self._mysql_cursor_ctx() as cur:
+                cur.execute(
+                    """SELECT DISTINCT session_id FROM chat_message
+                       WHERE user_id=%s AND (query LIKE %s OR answer LIKE %s)""",
+                    (user_id, f"%{q}%", f"%{q}%"))
+                hit_sids = {r[0] for r in cur.fetchall()}
+            all_rows = [x for x in all_rows
+                        if x["session_id"] in hit_sids or q.lower() in x["title"].lower()]
+        total = len(all_rows)
+        page = max(1, int(page))
+        page_size = max(1, min(int(page_size), 100))
+        start = (page - 1) * page_size
+        return {"sessions": all_rows[start:start + page_size],
+                "total": total, "page": page, "page_size": page_size}
+
+    def get_session_messages(self, session_id, user_id, limit=200):
+        """恢复会话：按消息序返回（LEFT JOIN qa_trace 带回 feedback/成本/延迟）。"""
+        with self._mysql_cursor_ctx() as cur:
+            cur.execute(
+                """SELECT m.role, m.query, m.answer, m.trace_id, m.ts,
+                          t.feedback, t.comment, t.latency_breakdown, t.cost
+                   FROM chat_message m LEFT JOIN qa_trace t ON m.trace_id = t.trace_id
+                   WHERE m.session_id=%s AND m.user_id=%s ORDER BY m.id ASC LIMIT %s""",
+                (session_id, user_id, limit))
+            rows = cur.fetchall()
+        out = []
+        for r in rows:
+            out.append({
+                "role": r[0], "query": r[1], "answer": r[2], "trace_id": r[3],
+                "ts": str(r[4]),
+                "feedback": r[5], "comment": r[6],
+                "latency_ms": json.loads(r[7] or "{}"),
+                "cost": json.loads(r[8] or "{}"),
+            })
+        return out
 
 
 _store: BaseStore | None = None

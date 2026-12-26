@@ -82,6 +82,19 @@ MYSQL_DDL = [
         cost            JSON
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_message (
+        id              BIGINT AUTO_INCREMENT PRIMARY KEY,
+        session_id      VARCHAR(64) NOT NULL,
+        user_id         VARCHAR(64) NOT NULL,
+        role            VARCHAR(16),
+        query           MEDIUMTEXT,
+        answer          MEDIUMTEXT,
+        trace_id        VARCHAR(64),
+        ts              DATETIME DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_chat_msg_sid (session_id, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
 ]
 
 # ---------------- SQLite DDL（memory 模式，字段对齐 MySQL）----------------

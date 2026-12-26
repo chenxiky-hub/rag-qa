@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     rerank_top_n: int = 5                # 精排后送入上下文的条数上限
     rerank_candidates: int = 8           # 喂给精排器的候选上限(CPU 每+1 约+1.5s,质量损益集中在前几位)
 
+    # ---- 多轮查询改写(会话追问→自包含查询)----
+    rewrite_enabled: bool = True         # 有会话历史时才触发;单轮主路径零开销零延迟
+    rewrite_max_turns: int = 3           # 改写器读会话最近 N 轮(3 轮=6 条消息),防 prompt 膨胀
+
     # ---- 图片理解(P2:架构图/流程图双通道)----
     image_backend: str = "vlm-api"       # off | vlm-api(走平台网关视觉模型)
     image_vlm_model: str = "glm"         # 网关注册的视觉模型 ID

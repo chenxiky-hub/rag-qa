@@ -26,6 +26,31 @@ class BaseGateway(ABC):
     def generate(self, messages: list[dict], trace_id: str, model: str) -> GenResult:
         ...
 
+    def condense_query(self, query: str, history: list[dict], model: str) -> GenResult:
+        """多轮改写：把依赖上下文的追问改写成自包含查询（Stand-alone Question）。
+
+        history: [{query, answer}, ...] 旧→新（已按 rewrite_max_turns 截断）。
+        返回 GenResult（改写文本 + 本次改写的 token 成本）；失败由调用方降级原 query。
+        """
+        turns = []
+        for h in history:
+            if h.get("query"):
+                turns.append(f"问：{h['query']}")
+            if h.get("answer"):
+                turns.append(f"答：{h['answer'][:500]}")
+        messages = [
+            {"role": "system", "content":
+                "你是检索查询改写器。根据对话历史把用户的最新问题改写成一个"
+                "不依赖上下文、可独立检索的自包含问题。要求："
+                "1.补全代词与省略的主语对象；2.保留用户原意，不扩展新问题；"
+                "3.只输出改写后的问题本身，不要任何解释或引号。"
+                "若最新问题本身已自包含，原样输出。"},
+            {"role": "user", "content":
+                ("对话历史：\n" + "\n".join(turns) + "\n\n") if turns else ""
+                + f"最新问题：{query}\n改写后的问题："},
+        ]
+        return self.generate(messages, trace_id="condense", model=model)
+
 
 class MockGateway(BaseGateway):
     """假生成：仅用于无平台 Key 时跑通链路，明确标注来源。"""
@@ -37,6 +62,10 @@ class MockGateway(BaseGateway):
             + "\n（接入企业 AI 平台网关后将生成真实答案）"
         )
         return GenResult(answer, len(context) // 2, 80)
+
+    def condense_query(self, query, history, model="mock"):
+        # Mock 无语义，改写等于原样返回（成本 0），保证 memory 演示链路行为可预期
+        return GenResult(query, 0, 0)
 
 
 class PlatformGateway(BaseGateway):

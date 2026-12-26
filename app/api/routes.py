@@ -21,13 +21,14 @@ from app.auth import sign_jwt, sign_service_jwt, decode_jwt, dev_user
 from app.config import get_settings
 from app.embedding import get_embedder
 from app.generate import generate_answer
-from app.governance import Tracer
+from app.governance import Tracer, calc_cost
 from app.ingest import ingest_document
 from app.production import (degraded_answer, get_breaker, get_limiter,
                             get_search_limiter, guarded_generate, log)
 from app.schemas import (
-    ChatRequest, ChatResponse, DevLoginRequest, DingTalkLoginRequest,
-    DocInfo, SearchRequest, SearchResponse, TokenResponse, TraceRecord, UserContext,
+    ChatRequest, ChatResponse, Citation, CostInfo, DevLoginRequest,
+    DingTalkLoginRequest, DocInfo, SearchRequest, SearchResponse, TokenResponse,
+    TraceRecord, UserContext,
 )
 from app.store import get_store
 from pathlib import Path
@@ -343,13 +344,49 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
     store = get_store()
     tracer = Tracer(req.query, user, req.trace_id)
 
-    # L0 embed query
-    vec = get_embedder().embed([req.query])[0]
+    # ---- 多轮查询改写（方案 3.13 前置件）：会话追问 → 自包含查询 ----
+    # 仅当带 session_id 且确有历史时才触发；单轮主路径零开销零延迟。
+    # 改写失败/关开关一律降级原 query——主链路永不因改写层阻塞。
+    s = get_settings()
+    effective_query = req.query
+    history = []
+    rewrite_cost = None
+    if req.session_id and s.rewrite_enabled:
+        history = store.get_chat_history(req.session_id, user.user_id,
+                                         limit=max(s.rewrite_max_turns * 2, 2))
+        # 只保留有内容的轮次，形成改写器上下文
+        history = [h for h in history if h.get("query") or h.get("answer")]
+    if history:
+        from app.generate import get_gateway
+        import time as _t
+        t_rw = _t.perf_counter()
+        try:
+            rw = get_gateway().condense_query(req.query, history, s.platform_model)
+            if rw.text.strip():
+                effective_query = rw.text.strip()
+                _rw_model = s.platform_model if s.llm_backend == "platform" else "mock"
+                rewrite_cost = calc_cost(_rw_model, rw.prompt_tokens, rw.completion_tokens)
+            tracer.mark("query_rewrite",
+                        original=req.query, rewritten=effective_query,
+                        turns_used=len(history),
+                        prompt_tokens=rewrite_cost.prompt_tokens if rewrite_cost else 0,
+                        completion_tokens=rewrite_cost.completion_tokens if rewrite_cost else 0,
+                        elapsed_ms=round((_t.perf_counter() - t_rw) * 1000, 1),
+                        backend=s.llm_backend)
+        except Exception as e:
+            log.warning("query_rewrite_degraded",
+                        extra={"trace_id": tracer.trace_id, "reason": str(e)[:200]})
+            tracer.mark("query_rewrite",
+                        original=req.query, rewritten=effective_query,
+                        turns_used=len(history), degraded=True,
+                        reason=str(e)[:200])
+
+    # L0 embed query（改写后）
+    vec = get_embedder().embed([effective_query])[0]
     tracer.mark("embed", dim=len(vec), model=get_embedder().version)
 
     # L1 双路召回（dense + sparse/BM25 → RRF 融合；权限与版本过滤在候选池阶段）
-    s = get_settings()
-    hybrid = store.search_hybrid(req.query, vec, s.top_k, user, tracer.trace_id)
+    hybrid = store.search_hybrid(effective_query, vec, s.top_k, user, tracer.trace_id)
     hits = hybrid["hits"]
     tracer.mark(
         "recall_dense",
@@ -372,7 +409,7 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
     from app.rerank import get_reranker
     t_rr = time.perf_counter()
     cand = hits[: max(s.rerank_candidates, s.rerank_top_n)]   # CPU 延迟治理:精排只看头部候选
-    reranked, rr_info = get_reranker().rerank(req.query, cand, s.rerank_top_n)
+    reranked, rr_info = get_reranker().rerank(effective_query, cand, s.rerank_top_n)
     hits = reranked
     rr_info["elapsed_ms"] = round((time.perf_counter() - t_rr) * 1000, 1)
     rr_info["candidates_capped"] = len(cand)
@@ -397,11 +434,10 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
     try:
         answer, citations, cost = guarded_generate(
             generate_answer, provider="platform_llm",
-            query=req.query, hits=hits, trace_id=tracer.trace_id)
+            query=effective_query, hits=hits, trace_id=tracer.trace_id)
     except Exception as e:
         degraded = True
         answer, reason = degraded_answer(hits)
-        from app.schemas import Citation, CostInfo
         citations = [
             Citation(marker=f"[{i}]", chunk_id=h.chunk_id, doc_id=h.doc_id,
                      source_doc=h.source_doc, page=h.page, section=h.section, text=h.text)
@@ -411,8 +447,28 @@ def chat(req: ChatRequest, request: Request = None, token: str = ""):
         log.warning("llm_degraded", extra={"trace_id": tracer.trace_id, "reason": str(e)})
     tracer.mark("generate", citations=[c.chunk_id for c in citations],
                 model=cost.model, degraded=degraded)
+    # 改写成本并入总账本（改写是独立 LLM 调用，不并账会低估真实成本）
+    if rewrite_cost is not None:
+        cost = CostInfo(
+            prompt_tokens=cost.prompt_tokens + rewrite_cost.prompt_tokens,
+            completion_tokens=cost.completion_tokens + rewrite_cost.completion_tokens,
+            total_tokens=cost.total_tokens + rewrite_cost.total_tokens,
+            estimated_cost_cny=round(cost.estimated_cost_cny + rewrite_cost.estimated_cost_cny, 6),
+            model=cost.model,
+        )
     tracer.answer = answer
     tracer.cost = cost
+
+    # 会话消息落库（query 存原始问法——改写只服务检索，对话语义仍认用户原文）
+    if req.session_id:
+        try:
+            store.append_chat_message(req.session_id, user.user_id, "user",
+                                      query=req.query, answer="", trace_id=tracer.trace_id)
+            store.append_chat_message(req.session_id, user.user_id, "assistant",
+                                      query="", answer=answer, trace_id=tracer.trace_id)
+        except Exception as e:
+            log.warning("chat_history_save_failed",
+                        extra={"trace_id": tracer.trace_id, "reason": str(e)[:200]})
 
     # 全量 trace 落库（不采样）—— 单问可回放归因
     tracer.finish(store)
@@ -469,6 +525,24 @@ def get_trace(trace_id: str, request: Request = None, token: str = ""):
     if not rec:
         raise HTTPException(404, "trace 不存在")
     return rec
+
+
+# ---------------- 历史会话（恢复 + 续聊） ----------------
+@router.get("/sessions")
+def list_sessions(request: Request = None, token: str = "", q: str = "",
+                  page: int = 1, page_size: int = 10):
+    """当前用户的历史会话列表：q 搜会话内容，page/page_size 服务端分页。"""
+    user = current_user(request, token)
+    return get_store().list_sessions(user.user_id, q=q, page=page, page_size=page_size)
+
+
+@router.get("/sessions/{session_id}/messages")
+def get_session_messages(session_id: str, request: Request = None, token: str = "",
+                         limit: int = 200):
+    """恢复会话消息（仅本人）。带 trace 元数据（feedback/成本/延迟），前端可继续反馈与归因。"""
+    user = current_user(request, token)
+    return {"session_id": session_id, "messages": get_store().get_session_messages(
+        session_id, user.user_id, limit=limit)}
 
 
 # ---------------- 反馈闭环（上线运营层缺口） ----------------
